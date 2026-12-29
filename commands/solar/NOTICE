@@ -1,10 +1,10 @@
-stratum-solar 0.1.0 (solar-optimize, pvgis-fetch)
+stratum-solar 0.1.1 (solar-optimize, pvgis-fetch)
 First-party Stratum command, MIT OR Apache-2.0. Source-only.
 
 Written in the project Stratum was built for, where it was adapted from
 that project's earlier dual-licensed solar planning module, and
 published here with its package metadata and documents adapted. The
-command's code is unchanged.
+command's code was unchanged in 0.1.0; 0.1.1 changes how it prints.
 
 PVGIS is a service of the European Commission's Joint Research Centre.
 This command is a client of its public interface and carries none of its

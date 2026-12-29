@@ -28,9 +28,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     ffi::OsString,
-    fs,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::outln;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -268,7 +268,7 @@ pub fn validate_revision(
 /// module documentation.
 pub fn run(mut args: Vec<OsString>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
+        outln!("{USAGE}")?;
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut args)?)?;
@@ -385,7 +385,7 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
         let name = format!("frame-{frame:04}.png");
         // The directory is new, so each frame is created, never replaced.
         let (_, mut copy) = root.create_new(&output.join(&name))?;
-        std::io::copy(&mut fs::File::open(&source)?, &mut copy)?;
+        std::io::copy(&mut stratum_safe_io::open(&source)?, &mut copy)?;
         copy.sync_all()?;
         drop(copy);
         if sha(&output.join(&name))? != hash {
@@ -411,11 +411,11 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
         &output.join("complete.json"),
         format!("{}\n", serde_json::to_string_pretty(&report)?).as_bytes(),
     )?;
-    println!(
+    outln!(
         "verified {count} frames: {} reused, {} rerendered",
         count - changed.len() as u64,
         changed.len()
-    );
+    )?;
     Ok(())
 }
 
@@ -423,6 +423,7 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::paths::absolute_paths;
+    use std::fs;
 
     fn receipt(world: &str, hashes: &[(u64, String)]) -> Value {
         json!({"source_scene_sha256":world,"fps":{"num":24000,"den":1001},"resolution":[16,9],

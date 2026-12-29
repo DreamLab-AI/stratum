@@ -186,7 +186,7 @@ pub fn new_entry(iter: i64, decision: &str, review: Value, score: Value, actions
 pub fn load_optional(path: Option<&std::path::Path>) -> Result<Value, String> {
     match path {
         Some(p) if p.exists() => {
-            let t = std::fs::read_to_string(p)
+            let t = stratum_safe_io::read_to_string(p)
                 .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
             serde_json::from_str(&t).map_err(|e| format!("invalid JSON in {}: {e}", p.display()))
         }

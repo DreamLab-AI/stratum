@@ -1,6 +1,7 @@
 //! Offline review rotation. Only a digest-bound disposition advances the ledger.
 use super::*;
 use std::{collections::BTreeMap, io::Read, os::unix::fs::PermissionsExt};
+use stratum_safe_io::outln;
 
 #[derive(Args)]
 pub(super) struct Queue {
@@ -72,7 +73,7 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         path.display()
     );
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    stratum_safe_io::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= limit, "file grew during read");
@@ -159,7 +160,7 @@ pub(super) fn run(q: Queue) -> Result<()> {
         meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
         "use a private ledger directory"
     );
-    let lock = fs::File::open(&q.ledger)?;
+    let lock = stratum_safe_io::open_dir(&q.ledger)?;
     lock.try_lock().context("review ledger busy")?;
     let mut files = fs::read_dir(&q.ledger)?
         .map(|e| e.map(|f| f.path()))
@@ -256,18 +257,18 @@ pub(super) fn run(q: Queue) -> Result<()> {
         tmp.as_file().sync_all()?;
         tmp.persist_noclobber(q.ledger.join(format!("{round:012}.json")))?;
         lock.sync_all()?;
-        println!("{}", json!({"recorded":round,"sha256":hash(bytes)}));
+        outln!("{}", json!({"recorded":round,"sha256":hash(bytes)}))?;
     } else {
         let queue: Vec<_> = ranked
             .iter()
             .map(|((_, _, topic), (_, info))| json!({"topic":topic,"review":info}))
             .collect();
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(
                 &json!({"round":round,"digest":digest,"next":first,"queue":queue})
             )?
-        );
+        )?;
     }
     Ok(())
 }

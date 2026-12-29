@@ -1,4 +1,4 @@
-stratum-toprank 0.5.0
+stratum-toprank 0.5.1
 First-party Stratum command, MIT. Source-only.
 
 Two programs: stratum-toprank (report, watch) and stratum-page-evidence.

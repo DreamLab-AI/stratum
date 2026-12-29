@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-tune"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -11,6 +11,7 @@ repository = "https://github.com/DreamLab-AI/stratum"
 license = "AGPL-3.0-only"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +20,9 @@ sha2 = "0.10"
 rustix = { version = "1", features = ["fs","process"] }
 tempfile = "3"
 pairwise-gate = "=0.1.0"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [lints.rust]
 unsafe_code = "deny"

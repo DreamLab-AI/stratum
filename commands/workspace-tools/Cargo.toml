@@ -1,13 +1,14 @@
 [workspace]
 [package]
 name="stratum-workspace-tools"
-version="0.1.0"
+version="0.1.1"
 edition="2021"
 license="MIT OR Apache-2.0"
 publish=false
 description="Optional workspace tools: four small MCP servers (images, page summaries, Gemini URL context, read-only Reddit) and a transcript archive command"
 repository="https://github.com/DreamLab-AI/stratum"
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 rustix = { version="1", features=["process","fs"] }
 anyhow = "1.0.104"
 glob = "0.3.4"
@@ -26,4 +27,5 @@ html-escape="0.2"
 sha2="0.10"
 
 [dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 wiremock = "0.6"

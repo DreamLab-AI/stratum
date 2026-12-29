@@ -10,6 +10,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+use stratum_safe_io::outln;
 use tokio::{io::AsyncReadExt, process::Command};
 
 #[derive(Parser)]
@@ -114,7 +115,7 @@ fn load(path: &Path) -> Result<Value> {
 /// Read a JSON file of at most `max` bytes. A build's generation marker
 /// lists every artefact, so it needs a larger allowance than a reply does.
 fn load_within(path: &Path, max: u64) -> Result<Value> {
-    let f = std::fs::File::open(path)?;
+    let f = stratum_safe_io::open(path)?;
     ensure!(
         f.metadata()?.is_file() && f.metadata()?.len() <= max,
         "expected small file"
@@ -385,7 +386,7 @@ async fn main() -> Result<()> {
                 .as_str()
                 .ok_or_else(|| anyhow!("invalid evidence"))?;
             ensure!(!id.chars().any(char::is_control), "unprintable id");
-            println!("{id}");
+            outln!("{id}")?;
             return Ok(());
         }
         _ => {
@@ -403,6 +404,6 @@ async fn main() -> Result<()> {
             }
         }
     };
-    println!("{out}");
+    outln!("{out}")?;
     Ok(())
 }

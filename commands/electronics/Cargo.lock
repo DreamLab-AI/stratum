@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-electronics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -423,9 +423,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stratum-safe-io",
  "stratum-sandbox",
  "tempfile",
  "wait-timeout",
+]
+
+[[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -420,28 +420,32 @@ fn live(projects: &Table) -> Result<BTreeMap<String, Counts>> {
     Ok(result)
 }
 
-fn display(r: &Report, top: usize) {
+/// Writes with `writeln!`, because `println!` panics when it cannot write.
+fn display(out: &mut impl Write, r: &Report, top: usize) -> Result<()> {
     let total = &r.total;
     let percent = total
         .cache_read_basis_points
         .map_or("n/a".into(), |bp| format!("{}.{:02}%", bp / 100, bp % 100));
-    println!(
+    writeln!(
+        out,
         "Cache read share of input {percent}   Delegation calls {}   Web calls {}",
         r.delegation_calls, r.web_calls
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{} tokens across {} sessions and {} calls",
         total.tokens, total.sessions, total.events
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Uncached input {}   Cache reads {}   Cache writes {}   Output {} (includes {} reasoning)",
         total.uncached_input,
         total.cache_read,
         total.cache_write,
         total.output,
         total.reasoning_in_output
-    );
-    println!("Input at first observed calls {}   Repeated usage {}   Counter decreases {}   Invalid records {}",r.first_observed_input,r.repeated_usage,r.counter_decreases,r.invalid_records);
+    )?;
+    writeln!(out, "Input at first observed calls {}   Repeated usage {}   Counter decreases {}   Invalid records {}",r.first_observed_input,r.repeated_usage,r.counter_decreases,r.invalid_records)?;
     for (name, table) in [
         ("Harness", &r.by_harness),
         ("Source", &r.by_source),
@@ -453,25 +457,31 @@ fn display(r: &Report, top: usize) {
     ] {
         let mut rows: Vec<_> = table.iter().collect();
         rows.sort_by_key(|(_, b)| std::cmp::Reverse(b.tokens));
-        println!("\n{name:<26}     Tokens  Sessions     Calls");
+        writeln!(out, "\n{name:<26}     Tokens  Sessions     Calls")?;
         for (k, b) in rows.into_iter().take(top) {
-            println!("{k:<26} {:>10} {:>9} {:>9}", b.tokens, b.sessions, b.events)
+            writeln!(
+                out,
+                "{k:<26} {:>10} {:>9} {:>9}",
+                b.tokens, b.sessions, b.events
+            )?;
         }
     }
     for (name, table) in [("Tool", &r.tools), ("MCP server", &r.mcp_servers)] {
         let mut rows: Vec<_> = table.iter().collect();
         rows.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
-        println!("\n{name:<26}      Calls");
+        writeln!(out, "\n{name:<26}      Calls")?;
         for (k, c) in rows.into_iter().take(top) {
-            println!("{k:<26} {c:>10}")
+            writeln!(out, "{k:<26} {c:>10}")?;
         }
     }
     if let Some(p) = &r.live_processes {
-        println!(
+        writeln!(
+            out,
             "\nLive local processes by project\n{}",
             serde_json::to_string_pretty(p).unwrap()
-        )
+        )?;
     }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -505,12 +515,13 @@ fn main() -> Result<()> {
             }
         }
     }
+    let mut out = std::io::stdout().lock();
     let mut report = scan.report;
     ensure!(report.files > 0, "no JSONL files found");
     if let Some(patterns) = scan.patterns {
         let summary = patterns.report(from, to, report.files, report.invalid_records);
-        serde_json::to_writer_pretty(std::io::stdout(), &summary)?;
-        println!();
+        serde_json::to_writer_pretty(&mut out, &summary)?;
+        writeln!(out)?;
         return Ok(());
     }
     report.first_observed_input = scan
@@ -530,17 +541,17 @@ fn main() -> Result<()> {
     }
     if opts.json {
         serde_json::to_writer_pretty(
-            std::io::stdout(),
+            &mut out,
             &Output {
                 from,
                 until: to,
                 usage: report,
             },
         )?;
-        println!();
+        writeln!(out)?;
     } else {
-        println!("{from} through {to} UTC   {} files", report.files);
-        display(&report, opts.top as usize);
+        writeln!(out, "{from} through {to} UTC   {} files", report.files)?;
+        display(&mut out, &report, opts.top as usize)?;
     }
     Ok(())
 }

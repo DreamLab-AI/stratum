@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use stratum_local_jobs::{capture, command, offline, run};
+use stratum_safe_io::outln;
 use walkdir::WalkDir;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -105,7 +106,7 @@ fn package(world: &Path, output: &Path) -> Result<()> {
             regions += 1;
         }
         archive.start_file(format!("World/{name}"), SimpleFileOptions::default())?;
-        io::copy(&mut File::open(entry.path())?, &mut archive)?;
+        io::copy(&mut stratum_safe_io::open(entry.path())?, &mut archive)?;
     }
     ensure!(
         regions > 0 && world.join("level.dat").metadata()?.len() > 0,
@@ -117,11 +118,11 @@ fn package(world: &Path, output: &Path) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().action {
         Action::Geocode { places, name } => {
-            let gazetteer: Value = serde_json::from_slice(&fs::read(places)?)?;
-            println!(
+            let gazetteer: Value = serde_json::from_slice(&stratum_safe_io::read(places)?)?;
+            outln!(
                 "{}",
                 bounds(gazetteer[&name].as_str().context("unknown place")?, 1)?
-            );
+            )?;
         }
         Action::OsmFetch {
             bbox,
@@ -178,7 +179,7 @@ fn main() -> Result<()> {
                 map.is_file() && map.metadata()?.len() <= 32 * 1024 * 1024,
                 "expected local map up to 32 MiB"
             );
-            let data = fs::read(map)?;
+            let data = stratum_safe_io::read(map)?;
             let count = validate_map(&data)?;
             if !online_terrain {
                 offline()?;

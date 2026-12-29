@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 struct Args {
@@ -94,7 +95,7 @@ fn inputs(config: &Config) -> Result<(String, String)> {
     for path in &config.files {
         ensure!(path.is_file(), "missing input {}", path.display());
         let mut digest = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+        std::io::copy(&mut stratum_safe_io::open(path)?, &mut digest)?;
         hash.update(digest.finalize());
     }
     Ok((
@@ -222,14 +223,14 @@ fn main() -> Result<()> {
     if matches!(action, Action::Run { .. }) {
         fs::create_dir_all(dir)?;
     }
-    let lock = fs::File::open(dir)?;
+    let lock = stratum_safe_io::open_dir(dir)?;
     // Keep the lock out of child processes. A nested or concurrent writer must not race us.
     lock.try_lock()
         .context("another experiment is active in this directory")?;
     ensure!(!journal.is_symlink(), "journal must not be a symlink");
     let exists = journal.try_exists()?;
     let mut events: Vec<Event> = if exists {
-        let text = fs::read_to_string(&journal)?;
+        let text = stratum_safe_io::read_to_string(&journal)?;
         ensure!(text.ends_with('\n'), "truncated journal");
         text.lines()
             .map(serde_json::from_str)
@@ -299,9 +300,9 @@ fn main() -> Result<()> {
         Action::Status => {}
     }
     let (config, current) = state(&events)?;
-    println!(
+    outln!(
         "{}",
         json!({"metric":config.metric,"unit":config.unit,"iterations":current.trials,"best":current.best,"latest":events.iter().rev().find(|e|matches!(e,Event::Measurement(_))),"stopped":current.reason(config.limit)})
-    );
+    )?;
     Ok(())
 }

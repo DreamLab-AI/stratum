@@ -1,0 +1,11 @@
+stratum-safe-io 0.1.0
+First-party Stratum library, MIT OR Apache-2.0, written for this repository in
+December 2026. The commands that build it are under AGPL-3.0-only (`video`
+with parts under MIT and Apache-2.0), MIT, or MIT OR Apache-2.0; this licence
+changes none of theirs.
+
+It uses the rustix crate on Unix and contains no code from it.
+
+Validation on 29 December 2026, Linux 7.3 x86-64: its own unit and
+documentation tests, and the tests of the commands that use it. Not run on
+another system.

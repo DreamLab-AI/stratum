@@ -43,7 +43,7 @@ fn private(dir: &Path) -> Result<File> {
             && meta.mode() & 0o777 == 0o700,
         "expected canonical private 0700 state directory"
     );
-    Ok(File::open(dir)?)
+    Ok(stratum_safe_io::open_dir(dir)?)
 }
 
 impl Options {

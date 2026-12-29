@@ -1,4 +1,4 @@
-stratum-cost 0.2.0
+stratum-cost 0.2.1
 First-party Stratum command, AGPL-3.0-only, published in this repository
 on 29 December 2026. Source-only: its tests read the examples and the
 guide of the skill skills/engineering/cost-estimation, so it is checked

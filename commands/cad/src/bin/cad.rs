@@ -7,6 +7,7 @@ use std::{
     process::Command,
 };
 use stratum_cad::{generation, offline};
+use stratum_safe_io::{errln, outln};
 
 fn allowed(args: &[String]) -> bool {
     if args.iter().any(|s| s == "mujoco-studio") {
@@ -38,7 +39,7 @@ fn main() -> Result<()> {
     ensure!(base.is_absolute(), "CAD cache must be absolute");
     let cache = base.join(&id[..16]);
     if args == ["stratum-info"] {
-        println!("Offline CAD {id} cache {}", cache.display());
+        outln!("Offline CAD {id} cache {}", cache.display())?;
         return Ok(());
     }
     ensure!(allowed(&args),"use cad --help for modelling commands or cad doctor --check. Management and updates are disabled");
@@ -75,7 +76,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             Err(err) => {
-                eprintln!("cad: virtual display unavailable ({err}), requesting numerical results")
+                errln!("cad: virtual display unavailable ({err}), requesting numerical results")
             }
         }
     }

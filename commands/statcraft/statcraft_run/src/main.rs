@@ -11,17 +11,39 @@
 //!
 //! `run` prints one JSON document: `{"dataset": {...}, "results": [{"command", "line", "result"}]}`.
 //! The script is `-` to read it from stdin. Exit status is non-zero on any load, parse or
-//! execution error, with the error printed to stderr.
+//! execution error, or when the output cannot be written, with the error printed to stderr.
+//! Data and script files must be regular files: a named pipe is refused, not waited for.
 
 use serde_json::{json, Value};
 use statcraft_core::DataSet;
 use statcraft_io::{load_csv_from_path, load_excel_from_path, load_spss_from_path, CsvOptions};
 use statcraft_syntax::{generate_full_syntax_reference, CommandBus, SyntaxDispatcher};
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
+/// Open a regular file without waiting: a plain open of a named pipe that nobody writes to
+/// would never return.
+fn open(path: &Path) -> std::io::Result<File> {
+    let regular = |is_file: bool| {
+        is_file.then_some(()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")
+        })
+    };
+    regular(path.metadata()?.is_file())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    regular(file.metadata()?.is_file())?;
+    Ok(file)
+}
+
 fn load(path: &Path, sheet: Option<&str>) -> Result<DataSet, String> {
+    // The engine opens the data by name itself, so this look is all that can be done here.
+    open(path).map_err(|e| format!("load {}: {e}", path.display()))?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -82,7 +104,11 @@ fn run(args: &[String]) -> Result<Value, String> {
             .map_err(|e| format!("stdin: {e}"))?;
         s
     } else {
-        std::fs::read_to_string(script).map_err(|e| format!("read {script}: {e}"))?
+        let mut s = String::new();
+        open(Path::new(script))
+            .and_then(|mut file| file.read_to_string(&mut s))
+            .map_err(|e| format!("read {script}: {e}"))?;
+        s
     };
     let data_set = load(Path::new(data), sheet)?;
     let summary = json!({"cases":data_set.row_count(),"variables":data_set.col_count()});
@@ -108,13 +134,15 @@ fn main() -> ExitCode {
         Some("syntax-help") => Ok(generate_full_syntax_reference()),
         _ => Err("usage: statcraft-run run <data> <script.sps|-> [--sheet NAME] | commands | syntax-help".into()),
     };
-    match out {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
+    // `println!` and `eprintln!` panic when they cannot write.
+    let printed = out.and_then(|text| {
+        writeln!(std::io::stdout(), "{text}")
+            .map_err(|e| format!("cannot write to standard output: {e}"))
+    });
+    match printed {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("statcraft-run: {e}");
+            let _ = writeln!(std::io::stderr(), "statcraft-run: {e}");
             ExitCode::FAILURE
         }
     }

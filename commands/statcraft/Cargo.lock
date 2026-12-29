@@ -521,6 +521,7 @@ dependencies = [
 name = "statcraft_run"
 version = "0.4.3"
 dependencies = [
+ "libc",
  "serde_json",
  "statcraft_core",
  "statcraft_io",

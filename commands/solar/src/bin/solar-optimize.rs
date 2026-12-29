@@ -2,6 +2,7 @@
 use clap::Parser;
 use serde_json::json;
 use std::time::Duration;
+use stratum_safe_io::{errln, outln};
 use stratum_solar::{fetch, pack, winter_noon_altitude, PvgisQuery, TiltMode, DESNZ_BAND};
 
 /// Illustrative offline assumption.
@@ -60,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     let mode = match TiltMode::parse(&a.tilt) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("{e}");
+            errln!("{e}");
             std::process::exit(2);
         }
     };
@@ -203,6 +204,6 @@ fn main() -> anyhow::Result<()> {
         "warnings": warnings,
     });
 
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    outln!("{}", serde_json::to_string_pretty(&result)?)?;
     Ok(())
 }

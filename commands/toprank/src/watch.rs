@@ -446,7 +446,7 @@ fn audit(opt: Options, date: NaiveDate, expected: Option<NaiveDate>) -> Result<(
     let prior = opt
         .previous
         .map(|p| -> Result<Prior> {
-            let file = File::open(p)?;
+            let file = stratum_safe_io::open(p)?;
             ensure!(
                 file.metadata()?.is_file() && file.metadata()?.len() <= 32 * 1024 * 1024,
                 "invalid history file"

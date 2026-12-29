@@ -2,6 +2,7 @@
 //! Model proposals require a second, independent approval before storage.
 use super::member::Member;
 use super::*;
+use stratum_safe_io::outln;
 
 const ACTIVE: &str = "coding-lessons";
 const ARCHIVE: &str = "coding-lessons-archive";
@@ -394,7 +395,7 @@ fn distil(dir: &Path, digest: String) -> Result<()> {
         lessons: proposals,
     };
     let id = save(&dir.join("draft.json"), &draft)?;
-    println!("{}", json!({"approve":id,"records":rows}));
+    outln!("{}", json!({"approve":id,"records":rows}))?;
     Ok(())
 }
 // Re-planning the same task must not reset confidence or refresh recency.
@@ -426,7 +427,7 @@ fn publish(dir: &Path, digest: &str) -> Result<()> {
             keys.push(key);
         }
     }
-    println!("{}", json!({"keys":keys}));
+    outln!("{}", json!({"keys":keys}))?;
     Ok(())
 }
 
@@ -510,7 +511,7 @@ fn contradict(key: &str, path: &Path, reviewed: &str) -> Result<()> {
     if status["archived"] == true {
         m.put(ARCHIVE, key, &serde_json::to_string(&lesson)?)?;
     }
-    println!("{status}");
+    outln!("{status}")?;
     Ok(())
 }
 
@@ -523,7 +524,7 @@ pub(super) fn run(action: Action) -> Result<()> {
         } => {
             let (task, summary) = load(&source)?;
             if summary.events.len() < 3 {
-                println!("{}", json!({"skipped":"too_few_events"}));
+                outln!("{}", json!({"skipped":"too_few_events"}))?;
                 return Ok(());
             }
             let model = model
@@ -532,10 +533,10 @@ pub(super) fn run(action: Action) -> Result<()> {
             let plan = preview(task, summary, model, now()?)?;
             private(&directory)?;
             let digest = save(&directory.join("plan.json"), &plan)?;
-            println!(
+            outln!(
                 "{}",
                 json!({"plan":digest,"task":plan.task,"evidence":evidence(&plan.task,&plan.summary)?,"calls":usize::from(plan.call.is_some())})
-            );
+            )?;
         }
         Action::Distil { directory, approve } => distil(&directory, approve)?,
         Action::Publish { directory, approve } => publish(&directory, &approve)?,
@@ -547,7 +548,7 @@ pub(super) fn run(action: Action) -> Result<()> {
         Action::Get { key } => {
             let mut m = Member::open()?;
             let lesson = get(&mut m, &key)?;
-            println!("{}", state(&mut m, &key, &lesson)?);
+            outln!("{}", state(&mut m, &key, &lesson)?)?;
         }
         Action::Find { query } => {
             let mut m = Member::open()?;
@@ -566,7 +567,7 @@ pub(super) fn run(action: Action) -> Result<()> {
                     .total_cmp(&a["rank"].as_f64().unwrap_or_default())
             });
             rows.truncate(3);
-            println!("{}", json!({"results":rows}));
+            outln!("{}", json!({"results":rows}))?;
         }
     }
     Ok(())

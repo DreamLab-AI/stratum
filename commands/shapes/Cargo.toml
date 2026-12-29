@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-shapes"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 description = "Render a Sculta model with Bob in a sandbox, only when both engines build the same shape"
@@ -14,6 +14,7 @@ name = "stratum-shape-render"
 path = "src/bin/stratum-shape-render.rs"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +24,9 @@ stratum-sandbox = { path = "../sandbox" }
 tempfile = "3"
 toml = "0.8"
 wait-timeout = "0.2"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [features]
 # Lets the internal sandbox entry point start any program, for the tests that

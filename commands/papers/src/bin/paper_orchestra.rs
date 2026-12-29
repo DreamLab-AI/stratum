@@ -15,6 +15,7 @@ use stratum_papers::paper_orchestra::{
     anti_leakage, citations, claim_evidence, concession, outline, preflight, reverse_outline,
     scoring, verify_refs, worklog, workspace,
 };
+use stratum_safe_io::{errln, out, outln, Unwritten};
 
 /// Deterministic helpers for the paper-orchestra skill (arXiv preprints).
 #[derive(Parser, Debug)]
@@ -280,7 +281,7 @@ enum Cmd {
 }
 
 fn read(path: &Path) -> Result<String, String> {
-    std::fs::read(path)
+    stratum_safe_io::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
@@ -300,7 +301,7 @@ fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
 fn load_paper(p: &Path) -> Result<Paper, String> {
     let paper = Paper::load(p).map_err(|e| e.to_string())?;
     for m in &paper.missing {
-        eprintln!(
+        errln!(
             "WARN: \\input/\\include target not found or refused: {m} (its text was not checked)"
         );
     }
@@ -325,15 +326,6 @@ fn read_score(path: &Path, full: bool) -> Result<serde_json::Value, (i32, String
 }
 
 fn main() -> ExitCode {
-    // Rust ignores SIGPIPE, so `println!` panics when stdout is a closed pipe
-    // (`stratum-papers ... | head`). Exit quietly with the conventional status.
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if info.to_string().contains("Broken pipe") {
-            std::process::exit(141);
-        }
-        default_hook(info);
-    }));
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -346,7 +338,7 @@ fn main() -> ExitCode {
     let code = match run(cli.cmd) {
         Ok(c) => c,
         Err((c, msg)) => {
-            eprintln!("ERROR: {msg}");
+            errln!("ERROR: {msg}");
             c
         }
     };
@@ -362,19 +354,32 @@ where
     move |e| (code, e.to_string())
 }
 
+/// [`fail`] for standard output. When its reader has gone away
+/// (`stratum-papers ... | head`), exit quietly with the conventional status.
+fn lost(code: i32) -> impl Fn(Unwritten) -> (i32, String) {
+    move |e| {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        fail(code)(e)
+    }
+}
+
 fn run(cmd: Cmd) -> Outcome {
     match cmd {
         Cmd::Init { out, force } => {
             match workspace::init_workspace(&out, force).map_err(fail(1))? {
                 workspace::InitOutcome::Created(p) => {
-                    println!("Workspace scaffolded at: {}", p.display());
-                    println!(
+                    outln!("Workspace scaffolded at: {}", p.display()).map_err(lost(1))?;
+                    outln!(
                         "Next: drop your idea.md and experimental_log.md into inputs/, then run:"
-                    );
-                    println!(
+                    )
+                    .map_err(lost(1))?;
+                    outln!(
                         "  stratum-papers validate-inputs --workspace {}",
                         p.display()
-                    );
+                    )
+                    .map_err(lost(1))?;
                     Ok(0)
                 }
                 workspace::InitOutcome::NonEmpty(p) => Err((
@@ -404,19 +409,19 @@ fn run(cmd: Cmd) -> Outcome {
             let mut fails = 0;
             for c in &r.checks {
                 match c.level {
-                    workspace::Level::Pass => println!("[PASS] {}", c.message),
-                    workspace::Level::Warn => println!("[WARN] {}", c.message),
+                    workspace::Level::Pass => outln!("[PASS] {}", c.message).map_err(lost(1))?,
+                    workspace::Level::Warn => outln!("[WARN] {}", c.message).map_err(lost(1))?,
                     workspace::Level::Fail => {
                         fails += 1;
-                        eprintln!("[FAIL] {}", c.message);
+                        errln!("[FAIL] {}", c.message);
                     }
                 }
             }
-            println!();
+            outln!().map_err(lost(1))?;
             if r.exit == 0 {
-                println!("Input validation: PASS");
+                outln!("Input validation: PASS").map_err(lost(1))?;
             } else {
-                println!("Input validation: FAIL ({fails} blocking problem(s))");
+                outln!("Input validation: FAIL ({fails} blocking problem(s))").map_err(lost(1))?;
             }
             Ok(r.exit)
         }
@@ -425,7 +430,7 @@ fn run(cmd: Cmd) -> Outcome {
             let idea = read(&idea).map_err(fail(1))?;
             let log = read(&log).map_err(fail(1))?;
             let r = workspace::consistency_check(&idea, &log);
-            print!("{}", r.text);
+            out!("{}", r.text).map_err(lost(1))?;
             Ok(i32::from(r.warnings > 0))
         }
 
@@ -437,22 +442,28 @@ fn run(cmd: Cmd) -> Outcome {
             let r = outline::validate_outline_text(&read(&path).map_err(fail(1))?, &label)
                 .map_err(fail(1))?;
             if !r.schema_errors.is_empty() {
-                eprintln!("SCHEMA ERRORS:");
-                r.schema_errors.iter().for_each(|e| eprintln!("  {e}"));
+                errln!("SCHEMA ERRORS:");
+                for e in &r.schema_errors {
+                    errln!("  {e}");
+                }
             }
             if !r.semantic_errors.is_empty() {
-                eprintln!("SEMANTIC ERRORS:");
-                r.semantic_errors.iter().for_each(|e| eprintln!("  {e}"));
+                errln!("SEMANTIC ERRORS:");
+                for e in &r.semantic_errors {
+                    errln!("  {e}");
+                }
             }
             if !r.warnings.is_empty() {
-                println!("WARNINGS:");
-                r.warnings.iter().for_each(|w| println!("  {w}"));
+                outln!("WARNINGS:").map_err(lost(1))?;
+                for w in &r.warnings {
+                    outln!("  {w}").map_err(lost(1))?;
+                }
             }
             if r.is_valid() {
-                println!("OK: {}", r.summary.unwrap_or_default());
+                outln!("OK: {}", r.summary.unwrap_or_default()).map_err(lost(1))?;
                 Ok(0)
             } else {
-                eprintln!("\nFAIL: {label}");
+                errln!("\nFAIL: {label}");
                 Ok(1)
             }
         }
@@ -461,12 +472,14 @@ fn run(cmd: Cmd) -> Outcome {
             let p = load_paper(&paper).map_err(fail(2))?;
             let leaks = anti_leakage::find_leaks(&p.raw_text());
             if leaks.is_empty() {
-                println!("OK: no anti-leakage violations in {}", paper.display());
+                outln!("OK: no anti-leakage violations in {}", paper.display()).map_err(lost(2))?;
                 return Ok(0);
             }
-            eprintln!("FAIL: anti-leakage violations in {}:", paper.display());
-            leaks.iter().for_each(|l| eprintln!("  {l}"));
-            eprintln!("Review these matches privately for unintended disclosures.");
+            errln!("FAIL: anti-leakage violations in {}:", paper.display());
+            for l in &leaks {
+                errln!("  {l}");
+            }
+            errln!("Review these matches privately for unintended disclosures.");
             Ok(1)
         }
 
@@ -488,26 +501,29 @@ fn run(cmd: Cmd) -> Outcome {
                         .map_err(fail(2))?;
                 }
                 let s = &report.summary;
-                println!("Claim-evidence gate: {} claims extracted", s.total);
-                println!("  supported:      {}", s.supported);
-                println!("  needs evidence: {}", s.unsupported);
-                println!(
+                outln!("Claim-evidence gate: {} claims extracted", s.total).map_err(lost(2))?;
+                outln!("  supported:      {}", s.supported).map_err(lost(2))?;
+                outln!("  needs evidence: {}", s.unsupported).map_err(lost(2))?;
+                outln!(
                     "  attributed:     {}  (cited to another paper)",
                     s.uncertain
-                );
+                )
+                .map_err(lost(2))?;
                 if report.unsupported.is_empty() {
-                    println!("PASS — all extracted claims are corroborated by experimental_log.md");
+                    outln!("PASS — all extracted claims are corroborated by experimental_log.md")
+                        .map_err(lost(2))?;
                     return Ok(0);
                 }
-                println!("\nNEEDS EVIDENCE (not found in experimental_log.md):");
+                outln!("\nNEEDS EVIDENCE (not found in experimental_log.md):").map_err(lost(2))?;
                 for i in &report.unsupported {
-                    println!("  [{}] {}", i.value, take(&i.claim, 120));
+                    outln!("  [{}] {}", i.value, take(&i.claim, 120)).map_err(lost(2))?;
                 }
-                println!(
+                outln!(
                     "\nWARN: {} claim(s) need evidence — review before submission.",
                     report.unsupported.len()
-                );
-                println!("Full report: {}", out.display());
+                )
+                .map_err(lost(2))?;
+                outln!("Full report: {}", out.display()).map_err(lost(2))?;
                 Ok(1)
             } else {
                 let ledger_path = ledger.expect("clap guarantees --log or --ledger");
@@ -520,34 +536,38 @@ fn run(cmd: Cmd) -> Outcome {
                         .map_err(fail(2))?;
                 }
                 let s = &r.summary;
-                println!(
+                outln!(
                     "Claim-evidence gate (ledger mode): {} \\{} uses, {} distinct ids, ledger of {} entries",
                     s.macro_uses, macro_name, s.distinct_ids, r.ledger_entries
-                );
-                println!("  errors (unknown or superseded id): {}", s.errors);
-                println!(
+                ).map_err(lost(2))?;
+                outln!("  errors (unknown or superseded id): {}", s.errors).map_err(lost(2))?;
+                outln!(
                     "  hand-typed numbers needing evidence: {}",
                     s.needs_evidence
-                );
-                println!("  hand-typed numbers attributed:       {}", s.attributed);
+                )
+                .map_err(lost(2))?;
+                outln!("  hand-typed numbers attributed:       {}", s.attributed)
+                    .map_err(lost(2))?;
                 for e in &r.errors {
                     let what = match &e.superseded_by {
                         Some(n) => format!("superseded by `{n}`"),
                         None => "unknown id".to_string(),
                     };
-                    println!("  ERROR `{}` {what} at {}:{}", e.id, e.file, e.line);
+                    outln!("  ERROR `{}` {what} at {}:{}", e.id, e.file, e.line)
+                        .map_err(lost(2))?;
                 }
                 for n in &r.needs_evidence {
-                    println!(
+                    outln!(
                         "  NEEDS EVIDENCE [{}] {}:{} ({})  {}",
                         n.value,
                         n.file,
                         n.line,
                         n.section,
                         take(&n.sentence, 120)
-                    );
+                    )
+                    .map_err(lost(2))?;
                 }
-                println!("Full report: {}", out.display());
+                outln!("Full report: {}", out.display()).map_err(lost(2))?;
                 Ok(r.exit_code())
             }
         }
@@ -559,13 +579,14 @@ fn run(cmd: Cmd) -> Outcome {
             if r.bib_entries == 0 {
                 return Err((1, format!("no @entry keys found in {}", bib.display())));
             }
-            println!(
+            outln!(
                 "{} has {} entries; {} cites {} unique keys",
                 bib.display(),
                 r.bib_entries,
                 paper.display(),
                 r.cited
-            );
+            )
+            .map_err(lost(2))?;
             if !r.unused.is_empty() {
                 let shown: Vec<&str> = r.unused.iter().take(25).map(String::as_str).collect();
                 let more = if r.unused.len() > 25 {
@@ -573,22 +594,25 @@ fn run(cmd: Cmd) -> Outcome {
                 } else {
                     String::new()
                 };
-                println!(
+                outln!(
                     "INFO: {} bib entries never cited (informational): {}{more}",
                     r.unused.len(),
                     shown.join(", ")
-                );
+                )
+                .map_err(lost(2))?;
             }
             if r.orphans.is_empty() {
-                println!("OK: no orphan cite keys");
+                outln!("OK: no orphan cite keys").map_err(lost(2))?;
                 return Ok(0);
             }
-            eprintln!(
+            errln!(
                 "\nFAIL: {} orphan \\cite key(s) (not in {}):",
                 r.orphans.len(),
                 bib.display()
             );
-            r.orphans.iter().for_each(|k| eprintln!("  - {k}"));
+            for k in &r.orphans {
+                errln!("  - {k}");
+            }
             Ok(1)
         }
 
@@ -600,7 +624,7 @@ fn run(cmd: Cmd) -> Outcome {
             let p = load_paper(&tex).map_err(fail(2))?;
             let r = citations::coverage_report(p.text(), &read(&pool).map_err(fail(2))?, threshold)
                 .map_err(fail(2))?;
-            print!("{}", r.text);
+            out!("{}", r.text).map_err(lost(2))?;
             Ok(r.exit)
         }
 
@@ -634,14 +658,16 @@ fn run(cmd: Cmd) -> Outcome {
                         )
                     })
                     .unwrap_or_default();
-                println!("{:<32} {:>3} {}{cut}", r.key, r.similarity, r.title_verdict);
+                outln!("{:<32} {:>3} {}{cut}", r.key, r.similarity, r.title_verdict)
+                    .map_err(lost(2))?;
             }
             let failed = out.iter().filter(|r| !r.pass).count();
-            println!(
+            outln!(
                 "{}/{} reference(s) pass (title similarity > {threshold})",
                 out.len() - failed,
                 out.len()
-            );
+            )
+            .map_err(lost(2))?;
             if let Some(j) = json {
                 write_json(&j, &out).map_err(fail(2))?;
             }
@@ -663,17 +689,18 @@ fn run(cmd: Cmd) -> Outcome {
                 write_json(&j, &serde_json::json!({ "sections": o })).map_err(fail(2))?;
             }
             let total: usize = o.iter().map(|s| s.paragraphs.len()).sum();
-            println!(
+            outln!(
                 "Reverse outline: {} sections, {total} paragraphs → {}",
                 o.len(),
                 out.display()
-            );
+            )
+            .map_err(lost(2))?;
             let counts = reverse_outline::flag_counts(&o);
             if counts.is_empty() {
-                println!("  no structural flags");
+                outln!("  no structural flags").map_err(lost(2))?;
             }
             for (name, n) in &counts {
-                println!("  {name}: {n}");
+                outln!("  {name}: {n}").map_err(lost(2))?;
             }
             Ok(i32::from(strict && !counts.is_empty()))
         }
@@ -712,7 +739,7 @@ fn run(cmd: Cmd) -> Outcome {
                 },
             )
             .map_err(fail(3))?;
-            println!("{}", to_pretty(&o).map_err(fail(3))?);
+            outln!("{}", to_pretty(&o).map_err(fail(3))?).map_err(lost(3))?;
             Ok(o.exit_code)
         }
 
@@ -735,7 +762,7 @@ fn run(cmd: Cmd) -> Outcome {
                 (None, None) => unreachable!("clap requires one of the two"),
             };
             let o = scoring::decision_band(s, accept_min, minor_min, major_min).map_err(fail(2))?;
-            println!("{}", to_pretty(&o).map_err(fail(2))?);
+            outln!("{}", to_pretty(&o).map_err(fail(2))?).map_err(lost(2))?;
             Ok(0)
         }
 
@@ -757,10 +784,10 @@ fn run(cmd: Cmd) -> Outcome {
             let o = scoring::analyse_trajectory(&entries, regression_threshold)
                 .map_err(fail(3))?
                 .ok_or_else(none)?;
-            print!("{}", o.text);
+            out!("{}", o.text).map_err(lost(1))?;
             if let Some(rp) = report_path {
                 write_json(&rp, &o.report).map_err(fail(1))?;
-                println!("Report written to: {}", rp.display());
+                outln!("Report written to: {}", rp.display()).map_err(lost(1))?;
             }
             Ok(o.exit)
         }
@@ -773,7 +800,7 @@ fn run(cmd: Cmd) -> Outcome {
             if let Some(o) = out {
                 write_json(&o, &report).map_err(fail(3))?;
             }
-            print!("{}", concession::summary(&report));
+            out!("{}", concession::summary(&report)).map_err(lost(3))?;
             Ok(report.exit_code())
         }
 
@@ -806,12 +833,13 @@ fn run(cmd: Cmd) -> Outcome {
             );
             worklog::append(&mut wl, entry, halted_because.as_deref()).map_err(fail(3))?;
             write_json(&path, &wl).map_err(fail(1))?;
-            println!(
+            outln!(
                 "OK: appended iter {iteration} ({decision}) to {}",
                 path.display()
-            );
+            )
+            .map_err(lost(1))?;
             if let Some(b) = wl.best_iter {
-                println!("    current best_iter: {b}");
+                outln!("    current best_iter: {b}").map_err(lost(1))?;
             }
             Ok(0)
         }
@@ -830,7 +858,7 @@ fn run(cmd: Cmd) -> Outcome {
                 abstract_max,
             })
             .map_err(fail(2))?;
-            print!("{}", report.render());
+            out!("{}", report.render()).map_err(lost(2))?;
             if let Some(j) = json {
                 write_json(&j, &report).map_err(fail(2))?;
             }

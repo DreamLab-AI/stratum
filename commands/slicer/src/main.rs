@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 #[command(
@@ -45,7 +46,7 @@ fn main() -> Result<()> {
     let index = profiles::Index::read(&args.profiles)?;
     if let Some(kind) = args.list {
         for name in index.list(&kind, &args.filter) {
-            println!("{name}");
+            outln!("{name}")?;
         }
         return Ok(());
     }
@@ -101,10 +102,10 @@ fn main() -> Result<()> {
         &out,
         rustix::fs::RenameFlags::NOREPLACE,
     )?;
-    println!(
+    outln!(
         "{}",
         json!({"printer":machine.fields["name"],"process":process.fields["name"],"output":out,"presets":presets.keys().collect::<Vec<_>>()})
-    );
+    )?;
     Ok(())
 }
 

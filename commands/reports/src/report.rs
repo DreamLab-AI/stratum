@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use stratum_safe_io::outln;
 use walkdir::WalkDir;
 
 fn run(dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
@@ -33,7 +34,7 @@ fn run(dir: &Path, tool: &str, args: &[&str]) -> Result<String> {
 
 pub fn preflight() -> Result<()> {
     run(Path::new("."), "latexmk", &["-norc", "-v"])?;
-    println!("latexmk available");
+    outln!("latexmk available")?;
     for (name, arg) in [
         ("pdflatex", "--version"),
         ("pdfinfo", "-v"),
@@ -41,7 +42,7 @@ pub fn preflight() -> Result<()> {
         ("pdftoppm", "-v"),
     ] {
         run(Path::new("."), name, &[arg])?;
-        println!("{name} available");
+        outln!("{name} available")?;
     }
     Ok(())
 }
@@ -101,7 +102,10 @@ fn stage(source: &Path, dir: &Path) -> Result<BTreeSet<PathBuf>> {
                     | "clo"
             )
         {
-            fs::copy(path, dir.join(relative))?;
+            io::copy(
+                &mut stratum_safe_io::open(path)?,
+                &mut fs::File::create(dir.join(relative))?,
+            )?;
         }
     }
     ensure!(dir.join("main.tex").is_file(), "project needs main.tex");
@@ -251,11 +255,11 @@ pub fn build(source: &Path, pdf: &Path, xelatex: bool) -> Result<()> {
         result.as_file_mut(),
     )?;
     result.persist_noclobber(pdf)?;
-    println!(
+    outln!(
         "{} pages, {} verified assets, {}",
         pages,
         figures.len(),
         pdf.display()
-    );
+    )?;
     Ok(())
 }

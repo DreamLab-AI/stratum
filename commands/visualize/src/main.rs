@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use stratum_safe_io::{errln, out, outln};
 use stratum_visualize::{
     browser, check_node, destinations, home, list_files, manuals, narrowed, node, node_version,
     notices, pin, refusal, tree_notices, verify_home, without_node_overrides, writes_outside,
@@ -23,18 +24,18 @@ const USAGE: &str = "usage: stratum-visualize info
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let Some(first) = args.next() else {
-        eprintln!("{USAGE}");
+        errln!("{USAGE}");
         return ExitCode::from(2);
     };
     let rest: Vec<OsString> = args.collect();
     let Some(first) = first.to_str().map(str::to_owned) else {
-        eprintln!("{USAGE}");
+        errln!("{USAGE}");
         return ExitCode::from(2);
     };
     match run(&first, &rest) {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("stratum-visualize: {message}");
+            errln!("stratum-visualize: {message}");
             ExitCode::from(1)
         }
     }
@@ -43,7 +44,7 @@ fn main() -> ExitCode {
 fn run(first: &str, rest: &[OsString]) -> Result<ExitCode, String> {
     match first {
         "-h" | "--help" | "help" => {
-            println!("{USAGE}");
+            outln!("{USAGE}")?;
             Ok(ExitCode::SUCCESS)
         }
         "info" => info(),
@@ -52,17 +53,17 @@ fn run(first: &str, rest: &[OsString]) -> Result<ExitCode, String> {
                 return Err("files takes one folder".into());
             };
             let listed = list_files(Path::new(folder))?;
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())?
-            );
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         "notices" => {
             let home = staged()?;
             match rest {
-                [] => print!("{}", notices(&home)?),
-                [what] if what == "tree" => print!("{}", tree_notices(&home)?),
+                [] => out!("{}", notices(&home)?)?,
+                [what] if what == "tree" => out!("{}", tree_notices(&home)?)?,
                 _ => return Err("notices takes nothing, or `tree`".into()),
             }
             Ok(ExitCode::SUCCESS)
@@ -73,10 +74,10 @@ fn run(first: &str, rest: &[OsString]) -> Result<ExitCode, String> {
             // When there is one, the module is still kept out of it.
             let home = stratum_visualize::home().ok();
             let cwd = env::current_dir().map_err(|e| format!("the current directory: {e}"))?;
-            println!(
+            outln!(
                 "{}",
                 stratum_visualize::glb::command(rest, home.as_deref(), &cwd)?
-            );
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         name => tool(name, rest),
@@ -94,51 +95,51 @@ fn unsupported_allowed() -> bool {
 }
 
 fn info() -> Result<ExitCode, String> {
-    println!(
+    outln!(
         "pinned: Visualize {} at {} ({})",
         pin("version"),
         pin("commit"),
         pin("repository")
-    );
+    )?;
     let mut ready = true;
     match staged() {
-        Ok(home) => println!("staged: {}", home.display()),
+        Ok(home) => outln!("staged: {}", home.display())?,
         Err(why) => {
             ready = false;
-            println!("staged: no ({why})");
+            outln!("staged: no ({why})")?;
         }
     }
     let node = node();
     match node_version(&node) {
         Ok(version) => match check_node(&version, unsupported_allowed()) {
-            Ok(None) => println!("node: {version}"),
-            Ok(Some(warning)) => println!("node: {version} (unsupported: {warning})"),
+            Ok(None) => outln!("node: {version}")?,
+            Ok(Some(warning)) => outln!("node: {version} (unsupported: {warning})")?,
             Err(why) => {
                 ready = false;
-                println!("node: no ({why})");
+                outln!("node: no ({why})")?;
             }
         },
         Err(why) => {
             ready = false;
-            println!("node: no ({why})");
+            outln!("node: no ({why})")?;
         }
     }
     match browser() {
-        Some(path) => println!("browser: {}", path.display()),
-        None => println!(
+        Some(path) => outln!("browser: {}", path.display())?,
+        None => outln!(
             "browser: none found (set CHROME_PATH). critique and check-studio will stop; pages still build"
-        ),
+        )?,
     }
-    println!("narration: not published here. Lessons are silent, with captions");
-    println!("glb: `glb inspect` and `glb convert` are part of this command and need neither the tree nor Node");
-    println!("tools:");
+    outln!("narration: not published here. Lessons are silent, with captions")?;
+    outln!("glb: `glb inspect` and `glb convert` are part of this command and need neither the tree nor Node")?;
+    outln!("tools:")?;
     for tool in TOOLS {
-        println!(
+        outln!(
             "  {:<17} {}{}",
             tool.name,
             tool.does,
             if tool.browser { " [browser]" } else { "" }
-        );
+        )?;
     }
     Ok(if ready {
         ExitCode::SUCCESS
@@ -153,7 +154,7 @@ fn manual(rest: &[OsString]) -> Result<ExitCode, String> {
     match rest {
         [] => {
             for (name, _) in &all {
-                println!("{name}");
+                outln!("{name}")?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -165,13 +166,13 @@ fn manual(rest: &[OsString]) -> Result<ExitCode, String> {
                 .ok_or_else(|| {
                     format!("no manual named {name}; run manual with no name for the list")
                 })?;
-            eprintln!(
+            errln!(
                 "stratum-visualize: this is the upstream project's text. Where it says `node <skill>/scripts/NAME.mjs`, run `stratum-visualize NAME`. Setup, narration, usage receipts, the live server, the MCP server and publishing are not offered here."
             );
-            print!(
+            out!(
                 "{}",
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
-            );
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         _ => Err("manual takes at most one name".into()),
@@ -196,7 +197,7 @@ fn tool(name: &str, rest: &[OsString]) -> Result<ExitCode, String> {
     let node = node();
     let version = node_version(&node)?;
     if let Some(warning) = check_node(&version, unsupported_allowed())? {
-        eprintln!("stratum-visualize: {warning}");
+        errln!("stratum-visualize: {warning}");
     }
     let script = home.join("scripts").join(format!("{name}.mjs"));
     if !script.is_file() {

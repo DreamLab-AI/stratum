@@ -12,7 +12,7 @@ mod estimate;
 mod report;
 
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read as _, Write as _},
     os::fd::AsFd as _,
     path::{Path, PathBuf},
@@ -227,20 +227,10 @@ fn emit(text: &str) -> Result<(), ExitCode> {
 /// Read one named file whole, up to the limit. The reason for a failure
 /// never quotes the file.
 fn read(path: &Path) -> Result<Vec<u8>, String> {
-    // Looked at before it is opened: opening a named pipe that nobody
-    // writes to would wait for ever. Looked at again once open, in case
-    // the name was given to something else in between.
-    let before = fs::metadata(path).map_err(|e| format!("cannot open: {}", e.kind()))?;
-    if !before.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    let file = File::open(path).map_err(|e| format!("cannot open: {}", e.kind()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot inspect: {}", e.kind()))?;
-    if !meta.is_file() {
-        return Err("not a regular file".to_owned());
-    }
+    let file = stratum_safe_io::open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => e.to_string(),
+        kind => format!("cannot open: {kind}"),
+    })?;
     let mut bytes = Vec::new();
     file.take(INPUT_LIMIT + 1)
         .read_to_end(&mut bytes)

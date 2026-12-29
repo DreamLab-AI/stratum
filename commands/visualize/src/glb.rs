@@ -1674,7 +1674,7 @@ pub fn read_file(path: &Path, reading: Reading, limits: &Limits) -> Result<Part,
 
 /// [`read_file`], naming the file in a message as the caller wrote it.
 fn read_shown(path: &Path, shown: &str, reading: Reading, limits: &Limits) -> Result<Part, String> {
-    let file = fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let file = stratum_safe_io::open(path).map_err(|e| format!("{shown}: {e}"))?;
     let length = file.metadata().map_err(|e| format!("{shown}: {e}"))?.len();
     if length > limits.file_bytes {
         return Err(format!(

@@ -248,6 +248,8 @@ the command line holds paths to a root.
 - 0.2.0 refuses things 0.1.0 accepted: a symbolic link anywhere on the way to an entry, a
   `FILE` reached through a link, and a ledger that is not a ledger. A cache directory that
   is deliberately a link to another volume must become a root on that volume, or a mount.
+- From 0.2.1 `sha256_file` and `ledger_spend` refuse a path that is not a regular file, where
+  0.2.0 waited on a FIFO or read a device.
 - No public signature has changed. The [changelog](CHANGELOG.md) lists each change.
 - Platforms: developed and tested on Linux. For Windows (`x86_64-pc-windows-gnu`) and
   macOS (`aarch64-apple-darwin`) the library, the program and the tests type-check, with

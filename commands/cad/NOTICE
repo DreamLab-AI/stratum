@@ -1,4 +1,4 @@
-stratum-cad 0.1.0 (cad, stratum-cad, stratum-cad-stage)
+stratum-cad 0.1.1 (cad, stratum-cad, stratum-cad-stage)
 First-party Stratum command, MIT OR Apache-2.0. Source-only: it installs
 as a workspace image layer and is not packed as a standalone archive.
 The launcher and installer are this project's own. wheels.lock.json pins

@@ -12,6 +12,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+use stratum_safe_io::outln;
 
 const LIMIT: usize = 1024 * 1024;
 const STATE_LIMIT: usize = 40 * LIMIT;
@@ -208,7 +209,7 @@ fn read_private(path: &Path) -> Result<(File, String)> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let guard = File::open(parent)?;
+    let guard = stratum_safe_io::open_dir(parent)?;
     guard.lock()?;
     let f = regular(path)?;
     let meta = f.metadata()?;
@@ -230,7 +231,7 @@ fn load(path: &Path) -> Result<(File, State)> {
 fn main() -> Result<()> {
     let action = Action::parse();
     if let Action::Session(args) = action {
-        println!("{}", session::run(args)?);
+        outln!("{}", session::run(args)?)?;
         return Ok(());
     }
     let path = match &action {
@@ -252,7 +253,7 @@ fn main() -> Result<()> {
                 recoveries: vec![],
             };
             s.save(state, true)?;
-            println!("{}", s.status()?);
+            outln!("{}", s.status()?)?;
             return Ok(());
         }
         Action::Status { state }
@@ -331,6 +332,6 @@ fn main() -> Result<()> {
         Action::Start { .. } | Action::Session(_) => unreachable!(),
     };
     drop(guard);
-    println!("{reply}");
+    outln!("{reply}")?;
     Ok(())
 }

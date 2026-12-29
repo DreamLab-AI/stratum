@@ -18,7 +18,7 @@ Work on a stable, trusted copy of the manuscript. Keep reports and terminal
 output private. They can include file names, addresses, quotations and
 unpublished results. Allow one writer per review log. Commands neither
 compile TeX nor submit a manuscript. Tests use synthetic files on Linux.
-No live submission, independent scientific review or host deployment was tested.
+No live submission, independent scientific review or host deployment was tested. When the reader of standard output has gone away (`stratum-papers ... | head`), a command ends quietly with status 141. Any other failure to print is an error with a message.
 
 ## Source and licences
 

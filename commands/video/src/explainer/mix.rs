@@ -54,6 +54,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::{out, outln};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -660,7 +661,7 @@ Exit: 0, or 1 with the reason.
 /// As [`run`], plus argument errors.
 pub fn run_cli(raw: Vec<OsString>) -> Result<()> {
     if wants_help(&raw) {
-        print!("{USAGE}");
+        out!("{USAGE}")?;
         return Ok(());
     }
     let mut raw = raw;
@@ -685,7 +686,7 @@ pub fn run_cli(raw: Vec<OsString>) -> Result<()> {
     options.target_lufs = args.number("--target-lufs")?.unwrap_or(options.target_lufs);
     options.true_peak = args.number("--true-peak")?.unwrap_or(options.true_peak);
     let outcome = run(&root, &options, &mut std::io::stdout())?;
-    println!("{}", outcome.output);
+    outln!("{}", outcome.output)?;
     Ok(())
 }
 

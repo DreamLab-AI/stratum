@@ -17,6 +17,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use stratum_safe_io::{errln, outln};
 
 #[derive(Parser)]
 enum Action {
@@ -495,7 +496,7 @@ fn main() -> Result<()> {
                 target: target.canonicalize()?,
             };
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
-            println!("{}", save(&dir, "plan.json", &plan)?);
+            outln!("{}", save(&dir, "plan.json", &plan)?)?;
         }
         Action::Train { dir, approve } => {
             let plan: Plan = load(&dir, "plan.json", &approve)?;
@@ -508,12 +509,10 @@ fn main() -> Result<()> {
                 "training fault"
             );
             if !(0.3..=0.8).contains(&metrics.hard_acc) {
-                eprintln!(
-                    "Training accuracy outside 30–80%. Check panel difficulty before staging."
-                );
+                errln!("Training accuracy outside 30–80%. Check panel difficulty before staging.");
             }
             let packet = json!({"plan":approve,"seed":s.seed,"inputs":s.train.iter().map(|i|&i.input).collect::<Vec<_>>(),"trials":obs["seed"],"scores":metrics});
-            println!("{}", save(&dir, "packet.json", &packet)?);
+            outln!("{}", save(&dir, "packet.json", &packet)?)?;
         }
         Action::Stage { dir, edits } => {
             let proposal: Edits = serde_json::from_slice(&read(&edits, 1 << 20)?)?;
@@ -522,17 +521,17 @@ fn main() -> Result<()> {
             let plan: Plan = load(&dir, "plan.json", &id)?;
             check(&plan.spec)?;
             apply(&plan.spec, &proposal)?;
-            println!(
+            outln!(
                 "{}",
                 save(&dir, "stage.json", &Stage { plan: id, proposal })?
-            );
+            )?;
         }
         Action::Validate { dir, approve } => {
             let (plan, stage, arms) = prepared(&dir, &approve)?;
             let obs = measure(&dir, "validation", &plan, &arms, &plan.spec.validation)?;
             let val = save(&dir, "validation.json", &obs)?;
             let run = decide(&stage, &plan, &arms, &obs, approve, val)?;
-            eprintln!(
+            errln!(
                 "{}",
                 serde_json::to_string(&scores(
                     &plan.spec.validation,
@@ -541,7 +540,7 @@ fn main() -> Result<()> {
                     plan.spec.replicates
                 )?)?
             );
-            println!("{}", save(&dir, "run.json", &run)?);
+            outln!("{}", save(&dir, "run.json", &run)?)?;
         }
         action => {
             let (dir, approve, stored) = match action {
@@ -582,7 +581,7 @@ fn main() -> Result<()> {
                 scores(&plan.spec.test, &obs, &arms, plan.spec.replicates)?,
                 &digest,
             );
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            outln!("{}", serde_json::to_string_pretty(&result)?)?;
         }
     }
     Ok(())

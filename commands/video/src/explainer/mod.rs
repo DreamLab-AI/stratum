@@ -150,7 +150,7 @@ pub fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
         return Err(format!("{shown} is {} bytes; the limit is {max}", meta.len()).into());
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
+    stratum_safe_io::open(path)
         .map_err(|e| format!("{shown}: {e}"))?
         .take(max + 1)
         .read_to_end(&mut bytes)

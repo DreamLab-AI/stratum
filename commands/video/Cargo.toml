@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-video"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -21,6 +21,7 @@ name = "stratum-video"
 path = "src/main.rs"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 generation-cache = "=0.2.0"
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 rustix = { version = "1", features = ["fs", "process"] }
@@ -31,6 +32,9 @@ stratum-sandbox = { path = "../sandbox" }
 tempfile = "3"
 # Reads a font's tables and one glyph's outline before FFmpeg is given the file; no hinting is needed.
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [features]
 # Lets the internal sandbox entry point start any program, for the tests that

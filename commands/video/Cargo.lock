@@ -491,6 +491,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "stratum-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -503,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-video"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "generation-cache",
  "goblin",
@@ -512,6 +519,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "skrifa",
+ "stratum-safe-io",
  "stratum-sandbox",
  "tempfile",
 ]

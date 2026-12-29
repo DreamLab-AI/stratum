@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 struct Args {
@@ -143,7 +144,7 @@ fn read_docs(root: &Path, docs: &mut Graph) -> Result<()> {
             continue;
         }
         ensure!(kind.is_file(), "invalid planning file {}", path.display());
-        let text = fs::read_to_string(&path)?.replace("\r\n", "\n");
+        let text = stratum_safe_io::read_to_string(&path)?.replace("\r\n", "\n");
         let (yaml, body) = text
             .strip_prefix("---\n")
             .and_then(|s| s.split_once("\n---\n"))
@@ -345,10 +346,10 @@ fn check(docs: &Graph, strict: bool) -> Result<()> {
         }
         order.push(next);
     }
-    println!(
+    outln!(
         "{}",
         json!({"documents":docs.len(),"task_order":order,"warnings":warnings})
-    );
+    )?;
     ensure!(
         !strict || warnings.is_empty(),
         "strict validation found warnings"
@@ -366,7 +367,7 @@ fn main() -> Result<()> {
     {
         return init(&root, &project, &stack, &description);
     }
-    let lock = fs::File::open(&root)?;
+    let lock = stratum_safe_io::open_dir(&root)?;
     if matches!(action, Action::New { .. }) {
         lock.lock()?;
     } else {
@@ -511,6 +512,6 @@ fn main() -> Result<()> {
             serde_yaml_ng::to_string(&v)?
         ),
     )?;
-    println!("{id}");
+    outln!("{id}")?;
     Ok(())
 }

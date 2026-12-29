@@ -41,6 +41,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::{errln, outln};
 
 /// Default longest freeze of a capture's last frame, in seconds.
 pub const FREEZE_CAP: f64 = 1.5;
@@ -339,7 +340,7 @@ fn font_source(plan: &Plan, root: &Root) -> Res<(PathBuf, &'static str)> {
 fn require_picture(path: &Path, shown: &str) -> Res<()> {
     use std::io::Read;
     let mut head = [0u8; 8];
-    let n = fs::File::open(path)
+    let n = stratum_safe_io::open(path)
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("{shown}: {e}"))?;
     let extension = path
@@ -735,7 +736,7 @@ fn is_checkout(repo: &Path) -> bool {
         return false;
     }
     let mut head = [0u8; 7];
-    fs::File::open(&git)
+    stratum_safe_io::open(&git)
         .and_then(|mut file| file.read_exact(&mut head))
         .is_ok_and(|()| &head == b"gitdir:")
 }
@@ -1470,7 +1471,11 @@ pub fn compose(root: &Root, plan_path: &Path, output: &Path, opts: &Options) -> 
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    fs::copy(&font, work.join("font.ttf")).map_err(text)?;
+    stratum_safe_io::open(&font)
+        .and_then(|mut font| {
+            std::io::copy(&mut font, &mut fs::File::create(work.join("font.ttf"))?)
+        })
+        .map_err(text)?;
     // The copy is what FFmpeg draws with, so it is what is checked and what is recorded.
     require_font(&work.join("font.ttf"), &font_name)?;
     probe_font(&work, &font_name)?;
@@ -1562,7 +1567,7 @@ pub fn compose(root: &Root, plan_path: &Path, output: &Path, opts: &Options) -> 
         (m.clone(), "mix", None)
     } else {
         if plan.music.is_some() {
-            eprintln!(
+            errln!(
                 "note: this plan names a music bed; only programme-mix places it, so the built-in track has none"
             );
         }
@@ -1595,7 +1600,7 @@ pub fn compose(root: &Root, plan_path: &Path, output: &Path, opts: &Options) -> 
     fs::write(work.join("captions.vtt"), &vtt).map_err(|e| e.to_string())?;
     fs::write(work.join("captions.srt"), &srt).map_err(|e| e.to_string())?;
     // Encode.
-    eprintln!("{}", profile.describe());
+    errln!("{}", profile.describe());
     let outcome = profile.search(video_dur, |crf| {
         let cand = format!("candidate-{crf}.mp4");
         let mut a = os(&["-loglevel", "error"]);
@@ -1852,7 +1857,7 @@ pub fn compose(root: &Root, plan_path: &Path, output: &Path, opts: &Options) -> 
         fs::rename(work.join(f), delivery.join(f)).map_err(|e| e.to_string())?;
     }
     rename_new(&delivery, output).map_err(text)?;
-    eprintln!(
+    errln!(
         "measured: {:.2} MB, {:.2} MB/min at CRF {}",
         bytes as f64 / super::encode::MB,
         outcome.mb_per_min,
@@ -1891,7 +1896,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
     });
     let cmd = it.next().transpose()?.ok_or(HELP)?;
     if cmd == "--help" || cmd == "-h" {
-        println!("{HELP}");
+        outln!("{HELP}")?;
         return Ok(());
     }
     let mut o = Options::default();
@@ -1910,7 +1915,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
         };
         match a.as_str() {
             "--help" | "-h" => {
-                println!("{HELP}");
+                outln!("{HELP}")?;
                 return Ok(());
             }
             "--preview" => o.preview = true,
@@ -1980,16 +1985,16 @@ pub fn run(args: Vec<OsString>) -> Result<(), String> {
         "validate" => {
             let loaded = load(&plan, &o)?;
             validate(&loaded, &root, !o.preview, o.mix.is_some(), o.freeze_cap)?;
-            println!("Manifest and assets valid");
+            outln!("Manifest and assets valid")?;
             Ok(())
         }
         "compose" => {
             let out = output.ok_or("compose requires --output")?;
             let r = compose(&root, &plan, &out, &o)?;
-            println!(
+            outln!(
                 "{}",
                 json!({"output": root.rel(&out).map_err(text)?, "status": r["status"], "duration": r["duration"]})
-            );
+            )?;
             Ok(())
         }
         other => Err(format!("unknown command {other}; use validate or compose")),

@@ -365,15 +365,23 @@ dependencies = [
 
 [[package]]
 name = "stratum-ontology"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "clap",
  "serde",
  "serde_json",
  "sha2",
+ "stratum-safe-io",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

@@ -402,6 +402,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stratum-safe-io"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "stratum-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -414,13 +421,14 @@ dependencies = [
 
 [[package]]
 name = "stratum-shapes"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
  "serde",
  "serde_json",
  "sha2",
+ "stratum-safe-io",
  "stratum-sandbox",
  "tempfile",
  "toml",

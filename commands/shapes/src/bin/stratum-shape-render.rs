@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
+use stratum_safe_io::{err, errln, out, outln};
 use stratum_shapes::jail::{self, Limits};
 use stratum_shapes::{differences, locate, parts, pins, run, sha256_file, size, Output};
 
@@ -91,19 +92,19 @@ fn enter_jail(args: std::env::ArgsOs) -> ExitCode {
     let (limits, program, rest) = match jail::parse(args) {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("stratum-shape-render: sandbox: {error:#}");
+            errln!("stratum-shape-render: sandbox: {error:#}");
             return ExitCode::from(126);
         }
     };
     if !cfg!(feature = "open-jail") {
         let pinned = sha256_file(Path::new(&program)).is_ok_and(|found| found == pins().bob.sha256);
         if !pinned {
-            eprintln!("stratum-shape-render: sandbox: only the pinned Bob binary is started here");
+            errln!("stratum-shape-render: sandbox: only the pinned Bob binary is started here");
             return ExitCode::from(126);
         }
     }
     let error = jail::enter(&limits, &program, &rest);
-    eprintln!("stratum-shape-render: sandbox: {error:#}");
+    errln!("stratum-shape-render: sandbox: {error:#}");
     ExitCode::from(126)
 }
 
@@ -196,7 +197,7 @@ fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
     let timeout = Duration::from_secs(args.timeout);
     let bob = find_bob()?;
 
-    let mut text = std::fs::read_to_string(&script)
+    let mut text = stratum_safe_io::read_to_string(&script)
         .with_context(|| format!("cannot read {}", script.display()))?;
 
     // Sculta first: a model it rejects is not shown to Bob at all.
@@ -222,7 +223,7 @@ fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
     if let Some(scene) = &args.scene_file {
         text.push('\n');
         text.push_str(
-            &std::fs::read_to_string(scene)
+            &stratum_safe_io::read_to_string(scene)
                 .with_context(|| format!("cannot read {}", scene.display()))?,
         );
     }
@@ -309,11 +310,11 @@ fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
     }
     let mut staged = tempfile::NamedTempFile::new_in(&out_dir)
         .with_context(|| format!("cannot write in {}", out_dir.display()))?;
-    std::io::copy(&mut std::fs::File::open(&picture)?, staged.as_file_mut())?;
+    std::io::copy(&mut stratum_safe_io::open(&picture)?, staged.as_file_mut())?;
     staged
         .persist(&out)
         .with_context(|| format!("cannot write {}", out.display()))?;
-    eprint!("{}", rendered.stderr);
+    err!("{}", rendered.stderr);
     Ok(Ok(out))
 }
 
@@ -338,28 +339,30 @@ fn main() -> ExitCode {
         }
     };
     if let Some(topic) = &args.bob_reference {
-        return match bob_reference(topic, Duration::from_secs(args.timeout)) {
-            Ok(text) => {
-                print!("{text}");
-                ExitCode::SUCCESS
-            }
+        let printed = bob_reference(topic, Duration::from_secs(args.timeout))
+            .and_then(|text| Ok(out!("{text}")?));
+        return match printed {
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("stratum-shape-render: {error:#}");
+                errln!("stratum-shape-render: {error:#}");
                 ExitCode::FAILURE
             }
         };
     }
     match render(&args) {
-        Ok(Ok(out)) => {
-            println!("{}", out.display());
-            ExitCode::SUCCESS
-        }
+        Ok(Ok(out)) => match outln!("{}", out.display()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                errln!("stratum-shape-render: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Err(Refusal(code, message))) => {
-            eprintln!("stratum-shape-render: {message}");
+            errln!("stratum-shape-render: {message}");
             ExitCode::from(code)
         }
         Err(error) => {
-            eprintln!("stratum-shape-render: {error:#}");
+            errln!("stratum-shape-render: {error:#}");
             ExitCode::FAILURE
         }
     }

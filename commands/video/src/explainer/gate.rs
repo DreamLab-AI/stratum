@@ -28,6 +28,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::outln;
 
 const HELP: &str =
     "usage: stratum-video render-gate VIDEO --plan DELIVERY/plan.json --out NEW_REVIEW_DIR
@@ -866,13 +867,13 @@ fn review(
             .map_err(|e| format!("render-gate.json: {e}"))?;
     }
     for (k, v) in report["checks"].as_object().into_iter().flatten() {
-        println!("{k}: {}", v["verdict"].as_str().unwrap_or("?"));
+        outln!("{k}: {}", v["verdict"].as_str().unwrap_or("?"))?;
     }
-    println!(
+    outln!(
         "review frames: {}/contact-sheet.png ({} frames)",
         shown(out),
         picks.len()
-    );
+    )?;
     Ok(!failed)
 }
 
@@ -895,7 +896,7 @@ pub fn run(args: Vec<OsString>) -> Result<bool, String> {
         };
         match a.as_str() {
             "--help" | "-h" => {
-                println!("{HELP}");
+                outln!("{HELP}")?;
                 return Ok(true);
             }
             "--root" => root_option = Some(PathBuf::from(val("--root")?)),

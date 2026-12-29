@@ -5,6 +5,7 @@
 //! `+faststart`; budgeted profiles search the CRF upward from 26 in steps of two to a ceiling
 //! of 34 and fail, naming both figures, when the ceiling is still over budget.
 use super::plan::Res;
+use stratum_safe_io::errln;
 
 /// Bytes in a megabyte for every budget in this crate.
 pub const MB: f64 = 1_000_000.0;
@@ -123,7 +124,7 @@ impl Profile {
         loop {
             let bytes = encode(crf)?;
             let mpm = per_minute(bytes, seconds);
-            eprintln!(
+            errln!(
                 "measured at CRF {crf}: {:.2} MB, {mpm:.2} MB/min over {seconds:.1} s",
                 bytes as f64 / MB
             );

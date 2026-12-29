@@ -20,6 +20,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+use stratum_safe_io::{Unwritten, errln, outln};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,7 +187,7 @@ fn links(
 
 /// SHA-256 of an in-package file as lower-case hex.
 fn file_digest(root: &Path, relative: &str) -> Result<String, String> {
-    let bytes = fs::read(root.join(relative))
+    let bytes = stratum_safe_io::read(root.join(relative))
         .map_err(|error| format!("cannot read {relative}: {error}"))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -509,7 +510,8 @@ fn report(args: &[PathBuf]) -> serde_json::Value {
         if args.len() != 2 {
             return Err(USAGE.into());
         }
-        let bytes = fs::read(&args[0]).map_err(|error| format!("read manifest: {error}"))?;
+        let bytes =
+            stratum_safe_io::read(&args[0]).map_err(|error| format!("read manifest: {error}"))?;
         serde_json::from_slice(&bytes).map_err(|error| format!("parse manifest: {error}"))
     })();
     let (outcome, counts) = match result {
@@ -549,13 +551,24 @@ fn report(args: &[PathBuf]) -> serde_json::Value {
         "verdict_counts":verdict_counts,"counts":counts,"errors":outcome.errors})
 }
 
+/// The exit status for a print: 0, or 1 with the reason on standard error.
+fn printed(result: Result<(), Unwritten>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            errln!("{error}");
+            1
+        }
+    }
+}
+
 /// Entry point of `stratum-video contract-check`. Prints the report as JSON
 /// and returns the exit status: 1 when the manifest is invalid, 2 when it is
-/// valid but not passed and `--require-pass` was given, otherwise 0.
+/// valid but not passed and `--require-pass` was given, otherwise 0. Also 1 when the report
+/// could not be printed.
 pub fn run(raw: Vec<std::ffi::OsString>) -> u8 {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
-        return 0;
+        return printed(outln!("{USAGE}"));
     }
     let mut args: Vec<_> = raw.into_iter().map(PathBuf::from).collect();
     let require_pass = args
@@ -564,7 +577,10 @@ pub fn run(raw: Vec<std::ffi::OsString>) -> u8 {
         .map(|index| args.remove(index))
         .is_some();
     let report = report(&args);
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    let text = serde_json::to_string_pretty(&report).unwrap();
+    if printed(outln!("{text}")) != 0 {
+        return 1;
+    }
     if report["valid"] != true {
         return 1;
     }

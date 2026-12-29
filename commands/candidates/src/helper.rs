@@ -1,6 +1,7 @@
 //! Approval, verification and versioned retrieval of member-owned pure helpers.
 use super::member::Member;
 use super::*;
+use stratum_safe_io::outln;
 
 const NS: &str = "verified-helpers";
 const ACTIVITY: &str = "helper-checks";
@@ -133,7 +134,7 @@ fn winner(dir: &Path, reviewed: &str, metadata: &Path, out: &Path) -> Result<()>
         meta: serde_json::from_slice(&read(metadata)?)?,
     };
     validate(&helper)?;
-    println!("{}", json!({"review":save(out,&helper)?}));
+    outln!("{}", json!({"review":save(out,&helper)?}))?;
     Ok(())
 }
 
@@ -211,10 +212,10 @@ fn verify(file: &Path, digest: &str, receipt: &Path) -> Result<()> {
         status: status.into(),
         helper: (status == "verified").then_some(h),
     };
-    println!(
+    outln!(
         "{}",
         json!({"receipt":save(receipt,&r)?,"status":status,"passed":passed})
-    );
+    )?;
     ensure!(
         status == "verified",
         "verification failed, receipt contains no code"
@@ -251,7 +252,7 @@ fn publish(path: &Path, digest: &str) -> Result<()> {
         let mut member = Member::open()?;
         member.put(ACTIVITY, digest, &activity)?;
         member.put(NS, &key, &data)?;
-        println!("{}", json!({"key":key,"activity":digest}));
+        outln!("{}", json!({"key":key,"activity":digest}))?;
     } else {
         ensure!(
             matches!(
@@ -263,7 +264,7 @@ fn publish(path: &Path, digest: &str) -> Result<()> {
         let mut member = Member::open()?;
         member.put(ACTIVITY, digest, &activity)?;
         member.put(REJECTED, digest, &activity)?;
-        println!("{}", json!({"quarantined":digest}));
+        outln!("{}", json!({"quarantined":digest}))?;
     }
     Ok(())
 }
@@ -279,10 +280,10 @@ fn lookup(query: &str, get: bool, version: Option<u32>) -> Result<()> {
     let mut member = Member::open()?;
     if get && query.contains(':') {
         ensure!(version.is_none(), "pin either a key or a version");
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&retrieve(&mut member, query)?)?
-        );
+        )?;
         return Ok(());
     }
     let mut groups = Vec::<(String, Helper)>::new();
@@ -302,14 +303,14 @@ fn lookup(query: &str, get: bool, version: Option<u32>) -> Result<()> {
                 .is_some_and(|(_, b)| b.meta.version == h.meta.version),
             "ambiguous version, pin the full key"
         );
-        println!("{}", serde_json::to_string_pretty(h)?);
+        outln!("{}", serde_json::to_string_pretty(h)?)?;
     } else {
         let hits: Vec<_> = groups
             .iter()
             .take(3)
             .map(|(key, h)| json!({"key":key,"description":h.meta.description}))
             .collect();
-        println!("{}", json!({"results":hits}));
+        outln!("{}", json!({"results":hits}))?;
     }
     Ok(())
 }

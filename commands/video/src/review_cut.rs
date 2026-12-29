@@ -23,6 +23,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+use stratum_safe_io::outln;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,7 +198,7 @@ fn clip_filter(i: usize, clip: &Clip, plan: &Plan) -> String {
 /// Entry point of `stratum-video review-cut`.
 pub fn run(mut args: Vec<OsString>) -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
+        outln!("{USAGE}")?;
         return Ok(());
     }
     let root = Root::new(&take_root_option(&mut args)?)?;
@@ -284,7 +285,7 @@ pub fn run(mut args: Vec<OsString>) -> Result<()> {
         "output":{"path":root.rel(&dest)?,"sha256":sha256_file(&dest)?,"probe":result},"status":p.status,
         "production_accepted":false,"audio":"silent diagnostic picture; no final dialogue or audio acceptance"}))?,
     )?;
-    println!("{frames}-frame diagnostic edit assembled with explicit source lineage");
+    outln!("{frames}-frame diagnostic edit assembled with explicit source lineage")?;
     Ok(())
 }
 

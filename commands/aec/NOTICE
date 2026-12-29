@@ -1,10 +1,10 @@
-stratum-aec 0.1.0
+stratum-aec 0.1.1
 First-party Stratum command, MIT. Source-only.
 
 Written in December 2026 in the project Stratum was built for and
 published here with its package metadata and documents adapted. The
-command's code is unchanged except for the paths of the two files it
-embeds.
+command's code was unchanged in 0.1.0 except for the paths of the two files
+it embeds; 0.1.1 changes how it opens its input and prints.
 
 It embeds two data files from the architecture-studio skill
 (skills/aec/architecture-studio): the header row of the product

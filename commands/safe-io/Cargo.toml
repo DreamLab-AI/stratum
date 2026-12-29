@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "stratum-safe-io"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Open a named file without waiting on a pipe, and print without panicking"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "MIT OR Apache-2.0"
+
+[features]
+# Helpers for the tests of the commands that use this library.
+probe = []
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

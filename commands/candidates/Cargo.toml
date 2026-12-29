@@ -2,12 +2,13 @@
 
 [package]
 name = "stratum-candidates"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-only"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -15,3 +16,6 @@ serde_json = "1"
 sha2 = "0.10"
 rustix = { version = "1", features = ["fs","process"] }
 tempfile = "3"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }

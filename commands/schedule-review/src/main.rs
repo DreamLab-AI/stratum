@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs::File, io::Read, path::PathBuf};
 use stratum_node_core::{CalendarSchedule, Schedule, UnixTime};
+use stratum_safe_io::outln;
 
 #[derive(Parser)]
 struct Args {
@@ -231,10 +232,10 @@ fn main() -> Result<()> {
     ensure!(bytes.len() <= 16 * 1024 * 1024, "snapshot too large");
     if let Some(digest) = args.supercronic_sha256 {
         let report = table::review(&bytes, &digest, &args.zone, args.at)?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        outln!("{}", serde_json::to_string_pretty(&report)?)?;
         return Ok(());
     }
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&review(
             &bytes,
@@ -243,7 +244,7 @@ fn main() -> Result<()> {
             args.runtime_secs,
             args.job.as_deref()
         )?)?
-    );
+    )?;
     Ok(())
 }
 

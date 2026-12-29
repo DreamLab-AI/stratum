@@ -5,6 +5,19 @@ All notable changes to `generation-cache` are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html); while the version is `0.x`, a
 change of the minor number may break callers.
 
+## [0.2.1] - unreleased
+
+### Fixed
+
+- `sha256_file` and `ledger_spend` waited for ever on a FIFO, and read a device as if it were
+  a file. Both now open without waiting (on Unix) and refuse anything but a regular file with
+  an error that names the path and says `not a regular file`. No signature has changed. The command line already
+  refused both.
+- The program panicked, with status 101, when standard error or standard output was full or
+  had no reader. A message that cannot be written is now dropped and the exit status stands:
+  1 for a miss, 2 for an error. Output that cannot be written, `--help` included, is an error
+  with status 2.
+
 ## [0.2.0] - 2026-12-28
 
 ### Security

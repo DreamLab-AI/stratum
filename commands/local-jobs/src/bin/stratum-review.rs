@@ -4,6 +4,7 @@ use clap::Parser;
 use serde_json::{json, Value};
 use std::{path::PathBuf, process::ExitCode};
 use stratum_local_jobs::{command, offline, run};
+use stratum_safe_io::{errln, outln};
 
 #[derive(Parser)]
 struct Args {
@@ -158,19 +159,19 @@ fn review() -> Result<bool> {
             "{name} status disagrees with report"
         );
     }
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(
             &json!({"coverage":coverage,"findings":findings,"history_checked":false})
         )?
-    );
+    )?;
     Ok(!findings.is_empty())
 }
 fn main() -> ExitCode {
     match review() {
         Ok(flag) => ExitCode::from(flag as u8),
         Err(err) => {
-            eprintln!("Incomplete review: {err:#}");
+            errln!("Incomplete review: {err:#}");
             ExitCode::from(2)
         }
     }

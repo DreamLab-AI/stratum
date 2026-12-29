@@ -1,4 +1,4 @@
-stratum-reports 0.1.0
+stratum-reports 0.1.1
 First-party Stratum command, AGPL-3.0-only. Source-only: it is not packed
 as a standalone archive, because its tests read skill examples from the
 skills/ tree of https://github.com/DreamLab-AI/stratum.

@@ -2,13 +2,14 @@
 
 [package]
 name = "stratum-evidence"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 publish = false
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+stratum-safe-io = { path = "../safe-io" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = {version="1",features=["float_roundtrip"]}
@@ -18,6 +19,9 @@ chrono = { version = "0.4", features = ["serde"] }
 regex="1"
 sha2="0.10"
 tempfile = "3"
+
+[dev-dependencies]
+stratum-safe-io = { path = "../safe-io", features = ["probe"] }
 
 [lints.rust]
 unsafe_code = "deny"

@@ -19,7 +19,7 @@ pub struct Index {
 }
 
 fn read(path: &Path) -> Result<Value> {
-    let s = fs::read_to_string(path)?;
+    let s = stratum_safe_io::read_to_string(path)?;
     serde_json::from_str(s.trim_start_matches('\u{feff}'))
         .with_context(|| path.display().to_string())
 }

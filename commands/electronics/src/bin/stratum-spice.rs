@@ -14,6 +14,7 @@ use stratum_electronics::{
     check, csv, file_stems, parse_log, parse_raw, spans, Checked, Expectation, Span,
     CHECKED_NGSPICE,
 };
+use stratum_safe_io::{errln, outln};
 use stratum_sandbox::Limits;
 use wait_timeout::ChildExt;
 
@@ -123,7 +124,7 @@ fn plain(path: &Path) -> Result<&str> {
 
 fn read_capped(path: &Path) -> Result<String> {
     let mut text = Vec::new();
-    std::fs::File::open(path)
+    stratum_safe_io::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
         .take(TEXT_LIMIT + 1)
         .read_to_end(&mut text)?;
@@ -371,7 +372,7 @@ fn simulate(args: &Args) -> Result<ExitCode> {
     let text = serde_json::to_string_pretty(&summary)?;
 
     // Print first, so the answer is on standard output even if DIR cannot be written.
-    println!("{text}");
+    outln!("{text}")?;
     if let Some(out) = &args.out {
         std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
         std::fs::write(out.join("run.log"), &log_text)?;
@@ -395,7 +396,7 @@ fn simulate(args: &Args) -> Result<ExitCode> {
 /// The internal call: confine this process and become ngspice.
 fn enter_sandbox(args: impl Iterator<Item = OsString>) -> ExitCode {
     let refuse = |why: String| {
-        eprintln!("stratum-spice: sandbox: {why}");
+        errln!("stratum-spice: sandbox: {why}");
         ExitCode::from(NO_SANDBOX)
     };
     let (limits, program, rest) = match stratum_sandbox::parse(args) {
@@ -437,7 +438,7 @@ fn main() -> ExitCode {
     match simulate(&args) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("stratum-spice: {error:#}");
+            errln!("stratum-spice: {error:#}");
             ExitCode::from(1)
         }
     }

@@ -11,6 +11,7 @@ use std::{
     io::Write,
     path::Path,
 };
+use stratum_safe_io::outln;
 
 type Result<T> = std::result::Result<T, String>;
 #[derive(Deserialize, Serialize, Clone)]
@@ -258,7 +259,7 @@ fn compile(s: &Scene, obs: &Observation, hash: &str) -> Result<Value> {
     )
 }
 fn read<T: serde::de::DeserializeOwned>(p: &str) -> Result<T> {
-    serde_json::from_slice(&fs::read(p).map_err(|e| format!("{p}: {e}"))?)
+    serde_json::from_slice(&stratum_safe_io::read(p).map_err(|e| format!("{p}: {e}"))?)
         .map_err(|e| format!("{p}: {e}"))
 }
 const USAGE: &str =
@@ -272,7 +273,7 @@ directory. OUTPUT must not exist. Exit: 0 done, 1 refused.";
 /// directory; `compile` refuses an output that exists.
 pub fn run(raw: Vec<OsString>) -> Result<()> {
     if raw.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{USAGE}");
+        outln!("{USAGE}")?;
         return Ok(());
     }
     let mut args = vec![String::from("scene-exchange")];
@@ -283,12 +284,12 @@ pub fn run(raw: Vec<OsString>) -> Result<()> {
         Some("validate") if args.len() == 3 => {
             let s: Scene = read(&args[2])?;
             validate(&s)?;
-            println!(
+            outln!(
                 "valid {}: {} objects, {} views",
                 s.id,
                 s.objects.len(),
                 s.views.len()
-            );
+            )?;
             Ok(())
         }
         Some("compile") if args.len() == 5 => {
@@ -296,7 +297,7 @@ pub fn run(raw: Vec<OsString>) -> Result<()> {
             let obs: Observation = read(&args[3])?;
             let hash = format!(
                 "{:x}",
-                Sha256::digest(fs::read(&args[2]).map_err(|e| e.to_string())?)
+                Sha256::digest(stratum_safe_io::read(&args[2]).map_err(|e| e.to_string())?)
             );
             let packet = compile(&s, &obs, &hash)?;
             let path = Path::new(&args[4]);
@@ -316,7 +317,7 @@ pub fn run(raw: Vec<OsString>) -> Result<()> {
             file.write_all(&text)
                 .and_then(|()| file.sync_all())
                 .map_err(|e| e.to_string())?;
-            println!("wrote {}", path.display());
+            outln!("wrote {}", path.display())?;
             Ok(())
         }
         _ => Err(USAGE.into()),
