@@ -1,0 +1,23 @@
+# Stratum skill module `games` (docs/design/skill-modules.md, D29).
+#
+# Changing a game and showing that the change works: the player's action,
+# a loop that can be tested, evidence; with notes for projects made with
+# Godot, Unity and Unreal Engine. Written here from the engines' own
+# documentation. It carries no file of another project.
+#
+# Select it when building a store:
+#
+#   stratum-skills build --module skills/games --out <store>
+#
+# The schema is that of deploy/skills/catalogue.toml. Every entry is
+# `action = "keep"`: the directory beside this file is the whole skill.
+#
+# No command is declared: a declared command is a required one, and no
+# engine is needed to read a project, plan a change or review one. The
+# commands the skill prints are for the person's own machine, where the
+# engine is.
+
+[[skill]]
+name = "game-dev"
+action = "keep"
+class = "prompt"
