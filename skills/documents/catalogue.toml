@@ -1,8 +1,11 @@
 # Stratum skill module `documents` (docs/design/skill-modules.md, D29).
 #
 # Reports, LaTeX articles and slides, books and Wardley maps, typeset and
-# checked locally. All four drive the command published in commands/reports
-# (docs/design/addons.md, D36); typesetting also needs a TeX distribution.
+# checked locally, and a guide to reviewing and editing prose. The first four
+# drive the command published in commands/reports (docs/design/addons.md,
+# D36); typesetting also needs a TeX distribution. The fifth, `prose-review`,
+# needs no command. Two of its references are edited from a third party's
+# skill (MIT, pinned; see its NOTICE).
 #
 # Select it when building a store:
 #
@@ -34,3 +37,8 @@ name = "wardley-maps"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-reports"]
+
+[[skill]]
+name = "prose-review"
+action = "keep"
+class = "prompt"

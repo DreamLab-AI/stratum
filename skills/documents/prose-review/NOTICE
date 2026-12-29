@@ -1,0 +1,96 @@
+prose-review
+============
+
+SKILL.md, this file, evals/evals.json and three of the five references
+(narrative.md, slop-scan.md, uk-english.md) were written for this
+repository and are under its licence, AGPL-3.0-only.
+
+Two references are edited from a third party's skill and stay under its
+licence, MIT, whose text is in LICENSE. This repository's edits to those
+two files are offered under the same terms.
+
+The third party is not affiliated with this repository, has not reviewed
+this skill and does not endorse it.
+
+Where the two files come from
+-----------------------------
+
+Addy Osmani, clarity. "MIT License", "Copyright (c) 2026 Addy Osmani".
+
+    https://github.com/addyosmani/clarity
+    commit e27ceeff60368cf6966b4ea00a5b9b36418ee9a0 (4 September 2026)
+
+LICENSE is that repository's file, byte for byte, at that commit.
+
+    file here               files there
+    references/editing.md   references/edit.md, references/medium.md
+    references/review.md    references/review.md, references/interview.md
+
+What was changed
+----------------
+
+Both files are abridged, put into UK spelling and reworded throughout.
+
+editing.md
+  - "Order of work", the six faults, the phrase list, what to keep, the
+    table of forms and the check of the edit follow the source's sections
+    in order. Its section on putting craft back is reduced to one line.
+  - The headings "Surface residue", "Preserve human material" and
+    "Formula carrying the argument" are changed, and so is the group name
+    "Chatbot wrapper". The source describes some formatting as revealing
+    an assistant's default behaviour; here it is only something to look
+    at for the reader's sake.
+  - The before and after sentences on the rota, and the supplier in place
+    of the source's software package, are new and made up.
+  - In the table of forms the row for fiction is left out: narrative.md
+    covers it. The notes under the table are cut to three sentences.
+
+review.md
+  - The two report forms keep the source's fields. "Pattern" is left out
+    and "Weight" (error, improvement, taste) is added; the source has that
+    distinction as a sentence. "ask-author" is "ask the writer".
+  - The worked example is new and made up.
+  - The opening request to the writer is shortened, and one of the seven
+    prompts and the three sample questions about a draft are left out.
+  - The record of who did what keeps the source's three lines. The two
+    sentences after it are new.
+
+Ideas in SKILL.md that are also in that source, in different words: settle
+the reader, the result and the kind of text first; protect facts and
+attribution; make the smallest change; mark a gap with [TK]; work from
+substance to sentences; review once and stop; make no claim from a
+detector's result. No run of five words is common to the two.
+
+Sources that are cited and not carried
+--------------------------------------
+
+  - European Commission, English Style Guide, "Last updated: May 2024".
+  - GOV.UK, A to Z style guide, and "Use clear language".
+
+uk-english.md quotes short passages of these, in quotation marks, with the
+paragraph or the page, as read on 29 December 2026. Rows without a source
+are ordinary usage.
+
+A program that is named and not carried
+---------------------------------------
+
+slop-scan is one program of the prose-sanitiser package, version 0.1.7,
+"MIT OR Apache-2.0", from the organisation that publishes this repository.
+
+    https://crates.io/crates/prose-sanitiser/0.1.7
+    https://github.com/DreamLab-AI/prose-sanitiser
+    tag v0.1.7, commit 37d8ea6a08e943597ea16815ef2b46d698fa9fc4
+
+Nothing of it is here. references/slop-scan.md quotes one phrase and four
+figures from the README of its prose-sanitiser-slop crate at that commit.
+The skill works without the program.
+
+Checked, and not checked
+------------------------
+
+On 29 December 2026 the program was installed on Linux x86-64 with the
+line the skill prints, and each command shown was run on small made-up
+files, with the exit statuses given in references/slop-scan.md.
+
+The method has not been tried on a real manuscript, and the routing cases
+in evals/evals.json have not been run with an assistant.
