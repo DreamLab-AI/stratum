@@ -31,12 +31,15 @@ it with 0.1.0 in both directions, byte for byte. The first reading found that
 the crate did not compile for Windows, and three faults: a first store failed when several
 started on an absent ledger at once; a ledger named inside the cache could be
 removed as a stale entry with its line; and the documents left out the one
-spelling of a path that is followed. This version carries the corrections,
+spelling of a path that is followed. Version 0.2.0 carries the corrections,
 with a test for each of the three faults, and CHANGELOG.md states them. The
 second reading, of those corrections, found no fault.
 
-Version 0.2.1 has not been published and that reader has not read it.
-CHANGELOG.md states what it changes.
+Version 0.2.1 was read by another independent reader on 29 December 2026, on
+Linux: the changes from 0.2.0, its public functions, whose signatures are the
+same, and its tests from the unpacked package. No fault was found in the
+code. The reading found that the changelog and README did not say that two
+functions now refuse a pipe that 0.2.0 read; both now say so.
 
 Not checked. Developed and tested on Linux with Rust 1.99.1. For Windows
 (x86_64-pc-windows-gnu) and macOS (aarch64-apple-darwin) the library, the
