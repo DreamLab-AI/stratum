@@ -1,7 +1,7 @@
 [workspace]
 [package]
 name="stratum-workspace-tools"
-version="0.1.1"
+version="0.1.2"
 edition="2021"
 license="MIT OR Apache-2.0"
 publish=false
@@ -14,7 +14,7 @@ anyhow = "1.0.104"
 glob = "0.3.4"
 regex = "1.13.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rmcp = { version = "3.2", features = ["server", "macros", "schemars", "transport-io"] }
+rmcp = { version = "3.9", features = ["server", "macros", "schemars", "transport-io"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
