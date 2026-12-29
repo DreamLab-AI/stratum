@@ -1,0 +1,56 @@
+# cargo-deny policy of the workspace commands. Each command is a Cargo workspace
+# of its own (docs/design/addons.md, D36), so the root's deny.toml does not
+# reach them. The `commands-supply-chain` job in CI runs it on every command that
+# has a manifest at the top of its directory. A command with a deny.toml of its
+# own is held to that one instead: `toprank`.
+#
+# It is the root policy (../deny.toml) without the root's exceptions, and it has
+# none of its own. Keep it so: an exception the owner has approved goes in the
+# deny.toml of the one command it is for, with a reason and a
+# `review again by` date, which CI reads there and not here.
+#
+# CI blocks on licences, bans and sources. It reports advisories, among them
+# yanked crates, and does not block on them; see the job.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# The default for these two is "workspace": direct dependencies only. The report
+# is to be complete, so the whole tree is read.
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+version = 2
+# Permissive licences plus this project's own. Anything else fails the build
+# and needs a deliberate entry here.
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    # webpki-roots: Mozilla's root certificate list, shipped as data in the
+    # client for TLS to a public origin. A permissive data licence.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal crates that are never published depend on siblings by path only.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
