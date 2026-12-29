@@ -6,7 +6,7 @@ version = "0.2.1"
 edition = "2021"
 description = "Offline token accounting and shell pattern reports for selected Claude Code and Codex logs"
 repository = "https://github.com/DreamLab-AI/stratum"
-include = ["src/**", "tests/**", "README.md", "LICENSE", "NOTICE", "Cargo.lock"]
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE", "Cargo.lock"]
 license = "AGPL-3.0-only"
 
 [dependencies]
