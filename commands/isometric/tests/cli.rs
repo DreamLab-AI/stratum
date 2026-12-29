@@ -226,7 +226,9 @@ fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
 fn an_output_that_cannot_be_written_is_not_a_success() {
     let file = corpus("compact-ok-plain.json");
     for args in [
-        &["icons"][..],
+        &["--help"][..],
+        &["--version"],
+        &["icons"],
         &["check", &file],
         &["check", "--json", &file],
     ] {
@@ -248,6 +250,23 @@ fn an_output_that_cannot_be_written_is_not_a_success() {
             stderr(&out).starts_with("stratum-isometric: cannot write to standard output: "),
             "{args:?}: {}",
             stderr(&out)
+        );
+        // A reader that left before the command began.
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let out = Command::new(BIN)
+            .env_clear()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            stderr(&out),
+            "stratum-isometric: cannot write to standard output: broken pipe\n",
+            "{args:?}"
         );
     }
 }

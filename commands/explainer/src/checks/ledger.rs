@@ -8,8 +8,7 @@ use serde_json::{json, Value};
 use super::checkout;
 use crate::{
     cite::{Range, Reference},
-    docs::check_size,
-    markdown,
+    docs::{check_size, read_alone},
     report::{count, escape, escape_short, Refusal, Report},
     tree::{named_text, Fault},
 };
@@ -74,6 +73,7 @@ pub fn run(file: &str, repo: &str) -> Result<Report, Refusal> {
     let text =
         named_text(file).map_err(|e| Refusal(format!("{}: {}", escape(file), e.reason())))?;
     check_size(file, &text)?;
+    let doc = read_alone(&text).map_err(|why| Refusal(format!("{}: {why}", escape(file))))?;
     let tree = checkout(repo)?;
     let mut sources: HashMap<String, Result<Indexed, Fault>> = HashMap::new();
     let mut out = String::new();
@@ -81,7 +81,7 @@ pub fn run(file: &str, repo: &str) -> Result<Report, Refusal> {
     let mut faults: Vec<Value> = Vec::new();
     let mut passed_over: Vec<Value> = Vec::new();
 
-    for (line, span) in markdown::read(&text).spans {
+    for (line, span) in doc.spans {
         let Some((path, spec)) = span.rsplit_once(':') else {
             continue;
         };

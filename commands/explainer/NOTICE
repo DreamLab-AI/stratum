@@ -1,4 +1,4 @@
-stratum-explainer 0.2.0
+stratum-explainer 0.3.0
 First-party Stratum command, AGPL-3.0-only. Source-only: its tests run
 the commands printed in the skill skills/engineering/explainer, so it is
 checked in the Stratum tree and is not packed as a standalone archive.

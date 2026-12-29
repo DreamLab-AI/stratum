@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 
 use super::{checkout, NOT_SOURCE};
 use crate::{
-    docs::{check_size, PAGE_LIMIT},
-    markdown,
-    report::{count, escape, Refusal, Report},
+    docs::{check_size, read_alone, PAGE_LIMIT},
+    markdown::{Full, Room, ITEM_BYTES},
+    report::{count, escape, escape_short, Refusal, Report},
 };
 
 const USUAL: [&str; 5] = [
@@ -20,6 +20,11 @@ const USUAL: [&str; 5] = [
 ];
 /// The most source files named by all the documents together.
 const SOURCE_LIMIT: usize = 5_000;
+/// The most bytes the names of those files take in the report, counting
+/// [`ITEM_BYTES`] beside each. A name counts for every document it is in.
+const NAMED_BYTES: usize = 16 << 20;
+/// The most characters shown of a title and of a revision.
+const SHOWN: usize = 200;
 const NOTE: &str = "Nothing was drawn, and no diagram was compared with the code.";
 
 /// The languages of a fenced block that stand for a picture.
@@ -30,7 +35,19 @@ pub fn is_diagram(language: &str) -> bool {
     )
 }
 
+/// The beginning of a title or a revision, and whether there was more.
+fn short(text: &str) -> (&str, bool) {
+    match text.char_indices().nth(SHOWN) {
+        Some((at, _)) => (&text[..at], true),
+        None => (text, false),
+    }
+}
+
 pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
+    run_within(repo, dir, NAMED_BYTES)
+}
+
+fn run_within(repo: &str, dir: Option<&str>, named: usize) -> Result<Report, Refusal> {
     let tree = checkout(repo)?;
     let found = match dir {
         Some(dir) if tree.is_dir(dir) => Some(dir),
@@ -61,6 +78,7 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
     let mut read = 0usize;
     // Whether each source named so far leads to a file of the checkout.
     let mut known: BTreeMap<String, bool> = BTreeMap::new();
+    let mut room = Room(named);
     for file in &listing.files {
         let end = file.rsplit_once('.').map_or("", |(_, e)| e);
         match end.to_ascii_lowercase().as_str() {
@@ -84,7 +102,13 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
                         continue;
                     }
                 };
-                let doc = markdown::read(&text);
+                let doc = match read_alone(&text) {
+                    Ok(doc) => doc,
+                    Err(why) => {
+                        unread.push(json!({"file": file, "reason": why}));
+                        continue;
+                    }
+                };
                 let mut here = 0usize;
                 for language in doc.fences.iter().filter(|l| is_diagram(l)) {
                     *kinds.entry(language.clone()).or_default() += 1;
@@ -102,6 +126,9 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
                     .iter()
                     .collect();
                 for source in &sources {
+                    room.take(source.len()).map_err(|Full| {
+                        Refusal(format!("names of source files that take more than {named} bytes, counting {ITEM_BYTES} beside each; name a smaller directory with --dir"))
+                    })?;
                     if !known.contains_key(*source) {
                         if known.len() == SOURCE_LIMIT {
                             return Err(Refusal(format!("more than {SOURCE_LIMIT} source files")));
@@ -119,12 +146,12 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
                     if title.is_empty() {
                         "no title".to_owned()
                     } else {
-                        escape(title)
+                        escape_short(title, SHOWN)
                     },
                     count(here, "diagram"),
                     count(sources.len(), "source file"),
                     match revision {
-                        Some(r) => format!(", at revision {}", escape(r)),
+                        Some(r) => format!(", at revision {}", escape_short(r, SHOWN)),
                         None => ", no revision".to_owned(),
                     }
                 ));
@@ -134,7 +161,9 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
                         escape(source)
                     ));
                 }
-                topics.push(json!({"file": file, "title": title, "diagrams": here, "sources": sources, "sources_not_found": gone, "revision": revision}));
+                let (title, title_cut) = short(title);
+                let revision = revision.map(short);
+                topics.push(json!({"file": file, "title": title, "title_cut": title_cut, "diagrams": here, "sources": sources, "sources_not_found": gone, "revision": revision.map(|r| r.0), "revision_cut": revision.is_some_and(|r| r.1)}));
             }
             _ => {}
         }
@@ -172,7 +201,7 @@ pub fn run(repo: &str, dir: Option<&str>) -> Result<Report, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use super::{run, SOURCE_LIMIT};
+    use super::{run, run_within, ITEM_BYTES, NAMED_BYTES, SOURCE_LIMIT};
 
     #[test]
     fn the_sources_of_all_documents_together_are_limited() {
@@ -192,5 +221,26 @@ mod tests {
         write("b.md", 1..SOURCE_LIMIT + 1);
         let refused = run(repo, None).map(|_| ()).expect_err("refused");
         assert_eq!(refused.0, "more than 5000 source files");
+    }
+
+    #[test]
+    fn the_names_kept_for_all_documents_together_are_limited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let topics = dir.path().join("diagrams");
+        std::fs::create_dir(&topics).expect("mkdir");
+        for name in ["a.md", "b.md"] {
+            let text = "---\nsources:\n  - a.rs\n---\n";
+            std::fs::write(topics.join(name), text).expect("write");
+        }
+        let repo = dir.path().to_str().expect("UTF-8");
+        // The same name in two documents is in the report twice.
+        let need = 2 * (ITEM_BYTES + "a.rs".len());
+        assert!(run_within(repo, None, need).is_ok());
+        let refused = run_within(repo, None, need - 1).map(|_| ());
+        assert!(refused
+            .expect_err("refused")
+            .0
+            .starts_with("names of source files that take more than 263 bytes"));
+        assert_eq!(NAMED_BYTES, 16_777_216);
     }
 }
