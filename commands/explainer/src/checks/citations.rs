@@ -8,10 +8,12 @@ use super::{checkout, READ_THEM};
 use crate::{
     cite::{judge, Range, TooMuch, Verdict, Work},
     docs::{Docs, Target},
-    report::{count, escape, escape_short, Refusal, Report},
+    report::{count, escape, escape_short, short, Refusal, Report},
 };
 
 const CITATION_LIMIT: usize = 5_000;
+/// The most characters shown of an address.
+const SHOWN: usize = 300;
 /// Bytes of source looked at in one run, counting each look.
 const WORK_LIMIT: u64 = 1 << 30;
 
@@ -45,11 +47,12 @@ const VERDICTS: [(&str, &str, bool); 9] = [
     ("bad-reference", "the reference cannot be followed", true),
 ];
 
-struct Row {
+struct Row<'a> {
     file: String,
     line: usize,
     words: String,
-    target: String,
+    /// Whole, where the documents hold it.
+    target: &'a str,
     verdict: &'static str,
     detail: String,
 }
@@ -71,7 +74,7 @@ pub fn run(docs: &str, repo: &str, all: bool) -> Result<Report, Refusal> {
                 file: file.clone(),
                 line: *line,
                 words: String::new(),
-                target: String::new(),
+                target: "",
                 verdict: "bad-reference",
                 detail:
                     "`](src:` here is not part of a Markdown link: write a space in a path as %20, and leave a blank line after an HTML tag"
@@ -104,7 +107,7 @@ pub fn run(docs: &str, repo: &str, all: bool) -> Result<Report, Refusal> {
                 file: file.clone(),
                 line: link.line,
                 words: link.text.clone(),
-                target: link.dest.clone(),
+                target: &link.dest,
                 verdict: "bad-reference",
                 detail,
             });
@@ -161,7 +164,7 @@ pub fn run(docs: &str, repo: &str, all: bool) -> Result<Report, Refusal> {
             format!(
                 " [{}]({})",
                 escape_short(&row.words, 120),
-                escape_short(&row.target, 300)
+                escape_short(row.target, SHOWN)
             )
         };
         out.push_str(&format!(
@@ -191,7 +194,10 @@ pub fn run(docs: &str, repo: &str, all: bool) -> Result<Report, Refusal> {
     ));
     let listed: Vec<Value> = rows
         .iter()
-        .map(|r| json!({"file": r.file, "line": r.line, "words": r.words, "target": r.target, "verdict": r.verdict, "detail": r.detail}))
+        .map(|r| {
+            let (target, target_cut) = short(r.target, SHOWN);
+            json!({"file": r.file, "line": r.line, "words": r.words, "target": target, "target_cut": target_cut, "verdict": r.verdict, "detail": r.detail})
+        })
         .collect();
     Ok(Report {
         text: out,

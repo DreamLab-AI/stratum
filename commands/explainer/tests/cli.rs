@@ -1016,7 +1016,7 @@ fn a_document_read_alone_has_the_same_limit() {
     for args in [&["prose", "c.md"][..], &["ledger", "--repo", ".", "c.md"]] {
         let out = run(dir.path(), args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        let why = format!("stratum-explainer: c.md: {limit} (");
+        let why = format!("stratum-explainer: c.md: {limit}; split the document (");
         assert!(stderr(&out).starts_with(&why), "{}", stderr(&out));
     }
 }
@@ -1048,4 +1048,111 @@ fn a_long_title_or_revision_is_cut_and_the_report_says_so() {
             assert_eq!(topic[format!("{key}_cut")], cut);
         }
     }
+}
+
+/// A phrase is looked for in the whole text, and 200 characters are kept.
+#[test]
+fn long_words_found_are_cut_and_the_report_says_so() {
+    // `the actual ` is 11 characters.
+    let (whole, long) = ("\u{e9}".repeat(189), "\u{e9}".repeat(190));
+    let text = format!("The actual {whole}.\n\nThe actual {long}.\n\nThe actual {long}x.\n");
+    let dir = tree(&[
+        ("a.md", &text),
+        ("allow.txt", &format!("the actual {long}x\n")),
+    ]);
+    let args = ["prose", "--allow", "allow.txt", "a.md"];
+    let out = run(dir.path(), &args);
+    assert_eq!(out.status.code(), Some(1));
+    let printed = format!("emphasis: the actual {}", "\\u{e9}".repeat(189));
+    let start = format!("a.md:1: {printed}\na.md:3: {printed} [cut]\na.md: 9 words\n");
+    assert!(stdout(&out).starts_with(&start), "{}", stdout(&out));
+    let out = run(dir.path(), &[&args[..], &["--json"]].concat());
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+    let kept = format!("the actual {whole}");
+    assert_eq!(
+        json["files"][0]["phrases"],
+        serde_json::json!([
+            {"line": 1, "group": "emphasis", "phrase": kept, "phrase_cut": false},
+            {"line": 3, "group": "emphasis", "phrase": kept, "phrase_cut": true},
+        ])
+    );
+}
+
+/// 200 are listed of one file and 5,000 of all; every one is counted.
+#[test]
+fn phrases_that_are_not_listed_are_counted_and_the_report_says_so() {
+    let dir = tree(&[
+        ("full.md", &"fixture\n".repeat(200)),
+        ("over.md", &"fixture\n".repeat(201)),
+        ("one.md", "a fixture\n"),
+        ("none.md", "words\n"),
+    ]);
+    let look = |full: usize, rest: &[&str]| {
+        let args = [&["prose"][..], &vec!["full.md"; full], rest].concat();
+        let (text, json) = (
+            run(dir.path(), &args),
+            run(dir.path(), &[&args[..], &["--json"]].concat()),
+        );
+        assert_eq!(text.status.code(), Some(1));
+        assert_eq!(json.status.code(), Some(1));
+        let json: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("JSON");
+        (stdout(&text), json)
+    };
+    let marks = |json: &serde_json::Value| -> Vec<(usize, bool)> {
+        let files = json["files"].as_array().expect("files");
+        let phrases = files.iter().filter_map(|f| f["phrases"].as_array());
+        phrases
+            .map(|p| {
+                let marks = p.iter().filter(|h| h["not_listed"] == true).count();
+                (p.len() - marks, marks == 1)
+            })
+            .collect()
+    };
+    let (text, json) = look(0, &["over.md", "one.md"]);
+    assert_eq!(marks(&json), [(200, true), (1, false)]);
+    assert_eq!(json["found"], 202);
+    assert!(text.contains("\nover.md: more than 200, the rest not listed\nover.md: 201 words\n"));
+
+    let (text, json) = look(25, &["none.md"]);
+    assert!(!text.contains("not listed"));
+    assert_eq!(json["found"], 5_000);
+    let (text, json) = look(25, &["one.md", "none.md", "over.md"]);
+    assert_eq!(
+        marks(&json)[24..],
+        [(200, false), (0, true), (0, false), (0, true)]
+    );
+    assert_eq!(json["found"], 5_202);
+    assert_eq!(
+        text.lines().filter(|l| l.contains(": evidence: ")).count(),
+        5_000
+    );
+    let end = "\none.md: more than 5000 in all files, the rest not listed\none.md: 2 words\nnone.md: 1 word\nover.md: more than 5000 in all files, the rest not listed\nover.md: 201 words\nevidence: how a claim was checked, which belongs in the ledger\n5202 phrases to look at\n";
+    assert!(text.ends_with(end), "{text}");
+}
+
+#[test]
+fn a_long_address_is_cut_and_the_report_says_so() {
+    let link = |n: usize| format!("src:{}", "\u{e9}".repeat(n - 4));
+    let (whole, long) = (link(300), link(301));
+    let text = format!("[a]({whole})\n[b]({long})\n![c]({whole})\n![d]({long})\n");
+    let dir = tree(&[("a.md", &text)]);
+    let look = |args: &[&str], list: &str, key: &str| {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+        let rows = json[list].as_array().expect("list").clone();
+        rows.iter()
+            .map(|r| {
+                assert_eq!(r[key], whole.as_str());
+                r[format!("{key}_cut")].as_bool().expect("mark")
+            })
+            .collect::<Vec<_>>()
+    };
+    let links = look(&["links", "--docs", ".", "--json"], "faults", "link");
+    assert_eq!(links, [false, true]);
+    let args = ["citations", "--docs", ".", "--repo", ".", "--json"];
+    assert_eq!(
+        look(&args, "citations", "target"),
+        [false, true, false, true]
+    );
 }

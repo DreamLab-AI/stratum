@@ -4,11 +4,13 @@ use serde_json::{json, Value};
 
 use crate::{
     docs::{Docs, Target},
-    report::{count, escape, escape_short, Refusal, Report},
+    report::{count, escape, escape_short, short, Refusal, Report},
 };
 
 /// The most faults listed. All are counted.
 const LISTED: usize = 5_000;
+/// The most characters shown of an address.
+const SHOWN: usize = 300;
 
 pub fn run(docs: &str) -> Result<Report, Refusal> {
     let docs = Docs::open(docs)?;
@@ -45,10 +47,11 @@ pub fn run(docs: &str) -> Result<Report, Refusal> {
                 "{}:{}: {}: {}\n",
                 escape(file),
                 link.line,
-                escape_short(&link.dest, 300),
+                escape_short(&link.dest, SHOWN),
                 why
             ));
-            faults.push(json!({"file": file, "line": link.line, "link": link.dest, "reason": why}));
+            let (dest, link_cut) = short(&link.dest, SHOWN);
+            faults.push(json!({"file": file, "line": link.line, "link": dest, "link_cut": link_cut, "reason": why}));
         }
     }
     if broken > LISTED {

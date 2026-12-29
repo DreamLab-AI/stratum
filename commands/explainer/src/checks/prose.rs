@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::{
     docs::{check_size, read_alone},
-    report::{count, escape, Refusal, Report},
+    report::{count, escape, escape_short, short, Refusal, Report},
     tree::named_text,
 };
 
@@ -125,6 +125,11 @@ const GROUPS: &[(&str, &str, &[&str])] = &[
 
 /// The most hits listed for one file.
 const LISTED: usize = 200;
+/// The most hits listed in one run. All are counted.
+const LISTED_ALL: usize = 5_000;
+/// The most characters kept of the words found. A word can be as long as
+/// the document.
+const SHOWN: usize = 200;
 
 struct Word {
     text: String,
@@ -146,16 +151,18 @@ pub fn run(files: &[&str], allow: Option<&str>) -> Result<Report, Refusal> {
         })
         .collect();
     let mut out = String::new();
-    let mut findings = 0usize;
+    let (mut findings, mut kept) = (0usize, 0usize);
     let mut listed: Vec<Value> = Vec::new();
     let mut groups_seen = std::collections::BTreeSet::new();
     for file in files {
         let text =
             named_text(file).map_err(|e| Refusal(format!("{}: {}", escape(file), e.reason())))?;
         check_size(file, &text)?;
-        let doc = read_alone(&text).map_err(|why| Refusal(format!("{}: {why}", escape(file))))?;
+        let doc = read_alone(&text)
+            .map_err(|why| Refusal(format!("{}: {why}; split the document", escape(file))))?;
         let mut total = 0usize;
         let mut hits: Vec<Value> = Vec::new();
+        let mut cut = false;
         let mut shown = String::new();
         for block in doc.prose {
             let words = words(&block.text);
@@ -179,26 +186,34 @@ pub fn run(files: &[&str], allow: Option<&str>) -> Result<Report, Refusal> {
                     }
                     findings += 1;
                     groups_seen.insert(*group);
+                    if cut {
+                        continue;
+                    }
+                    if hits.len() == LISTED || kept == LISTED_ALL {
+                        cut = true;
+                        let most = if hits.len() == LISTED {
+                            format!("more than {LISTED}")
+                        } else {
+                            format!("more than {LISTED_ALL} in all files")
+                        };
+                        shown.push_str(&format!("{}: {most}, the rest not listed\n", escape(file)));
+                        hits.push(json!({"not_listed": true}));
+                        continue;
+                    }
+                    kept += 1;
                     let line = block.line_at(words[at].at);
                     let found: Vec<&str> = words[at..at + phrase.len()]
                         .iter()
                         .map(|w| w.text.as_str())
                         .collect();
                     let found = found.join(" ");
-                    if hits.len() < LISTED {
-                        shown.push_str(&format!(
-                            "{}:{line}: {group}: {}\n",
-                            escape(file),
-                            escape(&found)
-                        ));
-                        hits.push(json!({"line": line, "group": group, "phrase": found}));
-                    } else if hits.len() == LISTED {
-                        shown.push_str(&format!(
-                            "{}: more than {LISTED}, the rest not listed\n",
-                            escape(file)
-                        ));
-                        hits.push(json!({"not_listed": true}));
-                    }
+                    shown.push_str(&format!(
+                        "{}:{line}: {group}: {}\n",
+                        escape(file),
+                        escape_short(&found, SHOWN)
+                    ));
+                    let (phrase, phrase_cut) = short(&found, SHOWN);
+                    hits.push(json!({"line": line, "group": group, "phrase": phrase, "phrase_cut": phrase_cut}));
                 }
             }
         }

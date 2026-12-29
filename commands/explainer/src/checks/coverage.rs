@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use super::{checkout, NOT_SOURCE};
 use crate::{
     docs::Docs,
+    markdown::{Full, Room, ITEM_BYTES},
     report::{count, escape, Refusal, Report},
     tree::Tree,
 };
@@ -18,6 +19,9 @@ use crate::{
 const PART_LIMIT: usize = 5_000;
 /// Bytes of documents looked through in one run, counting each part's look.
 const WORK_LIMIT: usize = 4 << 30;
+/// The most bytes the names of the parts, and of the documents listed for
+/// each, take in the report, counting [`ITEM_BYTES`] beside each.
+const NAMED_BYTES: usize = 32 << 20;
 /// The most documents listed for one part. All are counted.
 const LISTED: usize = 20;
 const NOTE: &str = "A mention is the name written anywhere in a document. It does not show that the part is explained.";
@@ -38,28 +42,43 @@ pub struct Places<'a> {
 }
 
 pub fn run(docs: &str, repo: &str, places: &Places) -> Result<Report, Refusal> {
+    run_within(docs, repo, places, NAMED_BYTES)
+}
+
+fn run_within(docs: &str, repo: &str, places: &Places, named: usize) -> Result<Report, Refusal> {
     let docs = Docs::open(docs)?;
     let tree = checkout(repo)?;
     // The name of a part and its kind, with the word to look for.
     let mut parts: BTreeMap<(&str, String), String> = BTreeMap::new();
+    let mut room = Room(named);
+    let too_long = |Full| {
+        Refusal(format!("names of parts, and of the documents that hold them, that take more than {named} bytes, counting {ITEM_BYTES} beside each; compare fewer parts at a time"))
+    };
+    let mut add = |kind, name: String, word: String| {
+        let taken = name.len();
+        if parts.insert((kind, name), word).is_none() {
+            room.take(taken).map_err(too_long)?;
+        }
+        Ok::<(), Refusal>(())
+    };
     for dir in &places.dirs {
         for path in children(&tree, dir)? {
-            parts.insert(("directory", path.clone()), path);
+            add("directory", path.clone(), path)?;
         }
     }
     for file in &places.routes {
         for (method, route) in routes(&read(&tree, file)?) {
-            parts.insert(("route", format!("{method} {route}")), route);
+            add("route", format!("{method} {route}"), route)?;
         }
     }
     for file in &places.compose {
         for service in services(&read(&tree, file)?) {
-            parts.insert(("service", service.clone()), service);
+            add("service", service.clone(), service)?;
         }
     }
     for dir in &places.records {
         for id in records(&tree, dir)? {
-            parts.insert(("record", id.clone()), id);
+            add("record", id.clone(), id)?;
         }
     }
     if parts.len() > PART_LIMIT {
@@ -91,6 +110,9 @@ pub fn run(docs: &str, repo: &str, places: &Places) -> Result<Report, Refusal> {
             .filter(|(_, text)| mentions(text, word))
             .map(|(file, _)| *file)
             .collect();
+        for file in within.iter().take(LISTED) {
+            room.take(file.len()).map_err(too_long)?;
+        }
         let omitted = unused.remove(name.as_str());
         let state = match (within.is_empty(), omitted) {
             (false, _) => 0,
@@ -232,7 +254,54 @@ fn mentions(text: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions, routes, services};
+    use super::{mentions, routes, run_within, services, Places, ITEM_BYTES, NAMED_BYTES};
+
+    #[test]
+    fn the_names_kept_are_limited() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.md"), "/ab\n").expect("write");
+        std::fs::write(dir.path().join("r.js"), "a.get('/ab')\na.get('/c')\n").expect("write");
+        let root = dir.path().to_str().expect("UTF-8");
+        let places = Places {
+            // Named twice, its routes are parts once.
+            routes: vec!["r.js", "r.js"],
+            ..Places::default()
+        };
+        let within = |named| run_within(root, root, &places, named).map(|r| r.findings);
+        let need = 3 * ITEM_BYTES + "GET /ab".len() + "GET /c".len() + "a.md".len();
+        assert_eq!(within(need).expect("report"), 1);
+        for named in [need - 1, ITEM_BYTES] {
+            let why = within(named).expect_err("refused").0;
+            let limit = format!("that take more than {named} bytes, counting 128 beside each");
+            assert!(why.contains(&limit), "{why}");
+        }
+    }
+
+    /// Through `run`, with the limit README.md gives.
+    #[test]
+    fn a_name_as_long_as_its_file_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.md"), "x\n").expect("write");
+        let names: Vec<String> = (0..5).map(|i| format!("{i}.yml")).collect();
+        for name in &names {
+            let text = format!(
+                "services:\n  {name}{}:\n",
+                "r".repeat(NAMED_BYTES / 4 - 200)
+            );
+            std::fs::write(dir.path().join(name), text).expect("write");
+        }
+        let root = dir.path().to_str().expect("UTF-8");
+        let look = |files: &[String]| {
+            let places = Places {
+                compose: files.iter().map(String::as_str).collect(),
+                ..Places::default()
+            };
+            super::run(root, root, &places).map(|r| r.findings)
+        };
+        assert_eq!(look(&names[..4]).expect("report"), 4);
+        let why = look(&names).expect_err("refused").0;
+        assert!(why.contains("more than 33554432 bytes"), "{why}");
+    }
 
     #[test]
     fn names_are_matched_whole() {

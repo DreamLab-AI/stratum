@@ -7,27 +7,32 @@
         {
           "group": "self",
           "line": 14,
-          "phrase": "this page"
+          "phrase": "this page",
+          "phrase_cut": false
         },
         {
           "group": "filler",
           "line": 14,
-          "phrase": "delves"
+          "phrase": "delves",
+          "phrase_cut": false
         },
         {
           "group": "emphasis",
           "line": 14,
-          "phrase": "the actual renderer"
+          "phrase": "the actual renderer",
+          "phrase_cut": false
         },
         {
           "group": "evidence",
           "line": 14,
-          "phrase": "verified"
+          "phrase": "verified",
+          "phrase_cut": false
         },
         {
           "group": "filler",
           "line": 14,
-          "phrase": "leverage"
+          "phrase": "leverage",
+          "phrase_cut": false
         }
       ],
       "words": 51
