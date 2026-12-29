@@ -2,8 +2,8 @@
 #
 # Engineering workflows that need only a checkout and public toolchains:
 # documentation checks, skill authoring, structural code search, planning from
-# requirements, Rust, Leptos web applications, WebAssembly, Jujutsu and a
-# complexity review.
+# requirements, Rust, Leptos web applications, WebAssembly, Jujutsu, a
+# complexity review and an engineering method.
 #
 # Select it when building a store:
 #
@@ -127,6 +127,15 @@ commands = ["stratum-candidates", "python3"]
 
 [[skill]]
 name = "vanity-engineering-review"
+action = "keep"
+class = "prompt"
+
+# `visioncraft` declares no command. The `visioncraft` and `sealmap` programs,
+# Deepsec and Agentic QE are optional and separate, and every passage about
+# one is conditional on its being installed. The module does not pin the
+# skill (`tier0`); an overlay can.
+[[skill]]
+name = "visioncraft"
 action = "keep"
 class = "prompt"
 

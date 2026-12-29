@@ -1,0 +1,236 @@
+visioncraft
+===========
+
+This skill is the engineering method of the VisionCraft project, which
+belongs to the organisation that publishes this repository. It is
+first-party text, and it is published here under the terms it was first
+offered under, not under this repository's AGPL-3.0-only: the MIT License
+or the Apache License, Version 2.0, at your option. Both texts are beside
+this file as LICENSE-MIT and LICENSE-APACHE. The one exception is the
+third-party Rust material under references/rust, described below.
+
+Where it comes from
+-------------------
+
+The directory is adapted from skills/visioncraft of VisionCraft:
+
+    https://github.com/DreamLab-AI/visioncraft
+    tag v0.3.0, commit 2c6627ce01d0e68bb0f48fc55a209b2c674716f1
+    (6 November 2026)
+    MIT OR Apache-2.0
+
+The skill's files were last changed there in commit
+a48ad4c748f1ae5fd59fdb0a710382ff43635e21 and were the same at the head of
+main on 29 December 2026, 515da140833cdf04cd913b42ee5a16bc544346c9.
+LICENSE-MIT and LICENSE-APACHE are that tag's files, byte for byte. The
+repository has no NOTICE file. Its copyright line is:
+
+    Copyright (c) 2026 DreamLab-AI and VisionCraft contributors
+
+The text here is a later revision of the skill than the tag holds. The
+later passages and files are first-party too and are published under the
+same two licences.
+
+Byte for byte the tag's files: assets/expectation.md,
+assets/traceability.md, assets/workshop.md, references/worked-examples.md,
+references/rust/port.md, references/rust/lints/lints.toml and three files
+under references/rust/sources (google-rust-style-guide.md,
+microsoft-rust-guidelines.md, rust-api-guidelines.md).
+
+What differs from the tag
+-------------------------
+
+Added whole:
+
+  - references/participants.md, on commissioning and writing an
+    independent review and on running several agents. It replaces the
+    tag's references/roles.md.
+  - references/proving.md, on showing that a fix, guard, state machine,
+    bound or cross-repository contract holds.
+  - references/release.md, on what to know before a branch becomes
+    public, before a merge and before a release.
+  - references/sealmap.md, on reading Rust and finding the authored
+    diagram topics a change affects with the Sealmap program.
+  - references/stratum.md, a short conditional note for a Stratum
+    workspace. The tag's host-specific reference is not carried.
+  - NOTICE, LICENSE-MIT and LICENSE-APACHE, and the three licence files
+    under references/rust.
+
+Changed:
+
+  - SKILL.md. The front matter drops `metadata`, drops the framework
+    named in the description, and gains `upstream`, `upstream_version`
+    and a longer `license`. The opening is shortened and says the
+    `visioncraft` command is optional. A section for a Stratum workspace
+    is added. The table of references gains rows for Sealmap, proving a
+    change and release; its row for roles is replaced by one for
+    reviewers; its rows for Deepsec and for a Rust-native UI are made
+    conditional; and the sentence under the table is shortened. "Start from the actual task", "Implement and
+    establish evidence" and "Review findings and delivery" are rewritten
+    more briefly, with new points on showing a test fail first, sibling
+    paths, disabling a guard, failure direction and authored diagram
+    topics. The closing section is replaced by "Background".
+  - assets/activation.md: two lines on authored diagram topics.
+  - assets/adr.md: one sentence on recording whether the owner ruled or
+    a recommendation was applied.
+  - references/architecture.md: the Sealmap row is extended; one
+    paragraph is removed; another tool's product name is replaced by
+    "another tool"; the last paragraph points to the Stratum note.
+  - references/agentic-qe.md: the opening says the package is separate,
+    under MIT and not included, and that the reference applies only where
+    it is installed; a paragraph gives the version, the date and what was
+    read; the sections on process state and on a second orchestration
+    tool are replaced by one shorter section, "State and upgrades".
+  - references/debugging.md: a pointer to proving.md.
+  - references/deepsec.md: the opening names the program's repository
+    and licence and says it is not included; a paragraph gives the
+    version, date and commit; the paragraph on the adapter says it is
+    part of the separate `visioncraft` program; the last sentence points
+    to the Stratum note.
+  - references/diagram-diagnosis.md: a pointer to sealmap.md.
+  - references/edd.md: one sentence on an age limit reworded.
+  - references/evaluation.md: one sentence on target harnesses reworded.
+  - references/methodologies.md: a paragraph on optional index tools is
+    replaced by one on treating a status as a claim and on recording a
+    recommendation as a recommendation.
+  - references/quality-gates.md: a row for documentation currency;
+    pointers to proving.md and release.md; two sentences on mutation
+    testing and defect prediction replaced; the plan limits are
+    attributed to version 0.3.0 of the `visioncraft` program.
+  - references/review-evidence.md: four passages shortened, with
+    pointers to participants.md and release.md; one word in the opening
+    replaced by 'codebase'.
+  - references/traceability.md: the toolkit is named in full; the
+    section on topologies is shortened and points to participants.md.
+  - references/rust/NOTICE.md: written again (see below).
+  - references/rust/steering.md, review.md, lints/clippy.toml: brought
+    to BeautifulRust's later commit. steering.md is further changed in
+    its introduction, in one bullet of section 0 (made conditional), in
+    one example and in its list of references; review.md in one phrase
+    ("the files under sources/"). references/rust/NOTICE.md lists every
+    difference from BeautifulRust.
+  - references/rust/browser-wasm.md: one table row removed (below).
+  - references/rust/rune.md: replaced by a short note (below).
+  - references/rust/sources/effective-rust.md and
+    rust-design-patterns.md: replaced by short notes (below).
+
+Not carried from the tag: references/roles.md; three files that a
+Stratum reader does not need (a host-specific reference, a guide and the
+data file that guide used); assets/provenance.json; and the four files
+of assets/rune-web.
+
+What was removed or replaced for publication
+--------------------------------------------
+
+  - A file-by-file provenance manifest in JSON. This notice and
+    references/rust/NOTICE.md stand in its place, and say what was
+    compared with what.
+  - A scaffold for an application on a third party's UI framework, and
+    the reference that went with it. The scaffold depended on a git
+    revision of an unreleased framework. Nothing here asks a reader to
+    depend on one: references/rust/rune.md is now a short conditional
+    note, the row for that framework's build script is gone from the
+    table in references/rust/browser-wasm.md, and the skill's
+    description no longer names the framework.
+  - The details of one deployment in the Stratum note: a client command,
+    the names of memory tools and what one node's image contains. The
+    note now says what any published Stratum node may offer, and says to
+    ask the node.
+  - Two digests of other people's books, whose terms do not allow a
+    digest to be distributed on the terms of this directory (below).
+  - One five-line code example in references/rust/steering.md that
+    followed an example in one of those books.
+  - The closing paragraph of references/rust/NOTICE.md, replaced by the
+    list of differences.
+
+Third-party material
+--------------------
+
+Everything third-party is under references/rust, and
+references/rust/NOTICE.md is its full notice. In short:
+
+  - steering.md, review.md, port.md, lints/lints.toml, lints/clippy.toml
+    and three digests under sources/ are from BeautifulRust by Morgan
+    Linton, https://github.com/morganlinton/BeautifulRust, at commit
+    355776404b0a115df476401f86e3cbe2bc9cd15d, under the MIT licence,
+    whose text is references/rust/LICENSE-BEAUTIFULRUST. The sections of
+    steering.md, review.md and port.md that are VisionCraft's own are
+    named in that notice.
+  - The three digests summarise the Rust Style Guide published by Google
+    (text CC BY 3.0, code samples Apache License 2.0), Microsoft's
+    Pragmatic Rust Guidelines (MIT) and the Rust API Guidelines (MIT or
+    Apache License 2.0). Each was compared with its source; the figures
+    and the attributions are in that notice.
+  - No digest is carried of Effective Rust (the online edition is under
+    CC BY-NC-ND 4.0, which does not allow adapted material to be shared)
+    or of Rust Design Patterns (MPL-2.0, which keeps a file containing
+    its text under that licence). In their place are two notes written
+    for this directory from each book's own contents list and, for the
+    first, its title page and preface.
+
+Other projects named
+--------------------
+
+The method names programs it can use where a host has them. None is
+included, none is required, and none of their makers is affiliated with
+this skill or has reviewed it. What is stated of each was read on
+29 December 2026 from the address given:
+
+    visioncraft   https://crates.io/crates/visioncraft
+                  0.3.0, published 6 November 2026, MIT OR Apache-2.0;
+                  0.1.0 and 0.2.0 are yanked. Its repository is the same
+                  organisation's.
+    Sealmap       https://crates.io/crates/sealmap
+                  0.4.0, published 3 November 2026, MIT OR Apache-2.0;
+                  0.1.0, 0.2.0 and 0.2.1 are yanked. Its repository is
+                  the same organisation's. Installed from crates.io into
+                  a scratch directory; `dense --stats`, `resolve` (found,
+                  changed body, absent with exit 1) and `pack --diff` (no
+                  topics, exit 1) were run on a made-up crate, and the
+                  other subcommands named were read in its help.
+    Deepsec       https://github.com/vercel-labs/deepsec
+                  Apache-2.0. npm `deepsec` 2.3.10 is dated 23 September
+                  2026 and records commit
+                  ce646748b6b2d7b088107ac29944c4129c49f11d; `latest` was
+                  2.3.16. The severity names and the `--no-ignore` option
+                  were found in the source at that commit. Not installed
+                  and not run.
+    Agentic QE    https://github.com/proffesor-for-testing/agentic-qe
+                  MIT. npm `agentic-qe` 3.15.10 is dated 19 October 2026;
+                  `latest` was 3.17.2. The tool names, parameters,
+                  settings and exit statuses were found in the source at
+                  the tag v3.15.10. Not installed and not run.
+    Rune          https://github.com/anomalyco/rune
+                  MIT licence file; default branch `dev`; no release and
+                  no tag. Not on crates.io, where `rune` is another
+                  project's crate. Not built and not run.
+
+Also named, to identify what a passage is about: the BHIL AI-First
+Development Toolkit (references/traceability.md); Mermaid
+(references/diagram-diagnosis.md); wasm-bindgen, wasm-pack, trunk, Vite,
+React, Leptos, Yew, Dioxus, wgpu and other crates and packages
+(references/rust/browser-wasm.md and the BeautifulRust files); Vitest and
+Jest (references/agentic-qe.md); and Bevy, Android, Chromium and Fuchsia
+in the BeautifulRust material. These are other projects' names.
+
+Not checked
+-----------
+
+  - The method has not been measured. references/evaluation.md is a
+    procedure, and the skill claims no improvement from following it.
+  - The `visioncraft` program was not installed or run for this
+    publication. The three plan limits in references/quality-gates.md
+    were read in its source at the tag.
+  - What references/deepsec.md says of the adapter's completion rules
+    and exit conventions describes the `visioncraft` program and was not
+    compared with it line by line.
+  - Nothing in references/rust/browser-wasm.md was built, and no browser
+    was opened.
+  - The three carried digests were compared with their sources for
+    shared wording, not for accuracy: nobody checked each rule against
+    its source.
+  - The two lint files were applied to a scratch crate with Rust 1.99.1
+    and Clippy 0.1.99: every lint name and every configuration key was
+    accepted, and an invented lint name and an invented key were each
+    reported. Whether each lint fires as its comment says was not
+    tested.
