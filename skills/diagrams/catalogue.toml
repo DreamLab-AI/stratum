@@ -11,6 +11,9 @@
 # A sixth, `diagram-design`, lays out one static HTML and SVG figure by hand.
 # It is an edited copy of a third party's skill (MIT, pinned; see its
 # NOTICE) and needs no command.
+# A seventh, `art`, plans an illustration and reviews it: it writes a brief,
+# includes no image generator and needs no command. Its guides are edited
+# from two third parties' work (MIT, both pinned; see its NOTICE).
 #
 # Select it when building a store:
 #
@@ -52,5 +55,10 @@ commands = ["stratum-isometric"]
 
 [[skill]]
 name = "diagram-design"
+action = "keep"
+class = "prompt"
+
+[[skill]]
+name = "art"
 action = "keep"
 class = "prompt"
