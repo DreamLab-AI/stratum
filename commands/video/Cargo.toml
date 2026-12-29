@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-video"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -22,7 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 stratum-safe-io = { path = "../safe-io" }
-generation-cache = "=0.2.0"
+generation-cache = "=0.2.1"
 goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,4 +1,4 @@
-stratum-video 0.2.1
+stratum-video 0.2.2
 First-party Stratum command, AGPL-3.0-only, with two modules adapted from
 an MIT project and five carried from a first-party Apache-2.0 package
 (both below). Source-only: it is not packed as a standalone
@@ -409,13 +409,16 @@ here, each with a test:
 - generation-cache was already a thin command over the published
   generation-cache crate (Apache-2.0, by this project's owner) and
   still is. The dependency is pinned to one exact version: 0.1.0 at
-  first, whose manifest gave a private repository as its address, and
-  0.2.0 since 28 December 2026, whose source is commands/generation-cache
-  in this repository. With 0.2.0 the check of the ledger that this
-  program made before the crate ran was removed: the crate makes it on
-  the file it has open, and refuses everything that check refused. The
-  messages for a refused ledger are now the crate's; the exit status is
-  2 as before. Two things differ for a caller. A file given to this
+  first, whose manifest gave a private repository as its address,
+  0.2.0 from 28 December 2026 and 0.2.1 since 29 December 2026, both
+  with their source in commands/generation-cache in this repository.
+  0.2.1 ends a panic when standard output or standard error cannot be
+  written. With 0.2.0 the check of the ledger that this program made
+  before the crate ran was removed: the crate makes it on the file it
+  has open, and refuses everything that check refused. The messages
+  for a refused ledger are now the crate's; the exit status is 2 as
+  before.
+  Two things differ for a caller. A file given to this
   tool through a symbolic link that stays inside the root, which 0.1.0
   followed, is refused. And a line of an existing ledger must be a
   whole receipt line, where the check here asked only for an object
@@ -480,7 +483,8 @@ Republic of Korea and the United States. It concerns the model's
 weights and outputs; this program carries none and computes a grid.
 
 Dependencies. From this repository, by path: stratum-sandbox
-(commands/sandbox, AGPL-3.0-only). From crates.io by the lock file:
+(commands/sandbox, AGPL-3.0-only) and stratum-safe-io (commands/safe-io,
+MIT or Apache-2.0). From crates.io by the lock file:
 generation-cache (Apache-2.0), goblin (MIT, to read the name of the
 loader from the FFmpeg executable), serde, serde_json, sha2, tempfile,
 skrifa (to read a font before FFmpeg is given it),
@@ -593,6 +597,13 @@ Not checked
   The date in that directory's changelog was set afterwards, so the
   published 0.2.0 package carries "unreleased" on that line. Who
   published it was not checked.
+- The move to generation-cache 0.2.1 was read once by someone else, on
+  29 December 2026. The reader compared the published package with
+  commands/generation-cache at the commit it names, where the files are the
+  same, and ran this program before and after the move in 1,395 cases. They
+  differ only where the old one ended with a panic, status 101. The reading
+  found no blocker. It found that this file did not name stratum-safe-io
+  among the dependencies; it now does.
 
 Validation when published here, 28 December 2026, Linux 7.3 x86-64, Rust
 1.99.1, FFmpeg 9.0.2: 183 tests with --include-ignored, 141 without,
@@ -640,3 +651,9 @@ Validation at version 0.2.1, which refuses a named pipe given as a file and
 does not panic when a stream cannot be written, 29 December 2026, same host,
 with no ffmpeg, ffprobe or tesseract on PATH: 215 tests and 42 documentation
 examples pass; the 62 ignored tests were not run with this version.
+
+Validation at version 0.2.2, the move to generation-cache 0.2.1, 29
+December 2026, Linux 7.3 x86-64, Rust 1.99.1, with no FFmpeg or Tesseract
+on PATH: 215 tests and 42 documentation examples pass; the 62 ignored
+tests, which need FFmpeg or the sandbox, were not run for it. fmt, clippy
+with warnings denied, and rustdoc without warnings.

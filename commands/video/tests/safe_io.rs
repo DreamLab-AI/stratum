@@ -52,7 +52,6 @@ fn a_lost_standard_error_keeps_the_status() {
 #[test]
 fn lost_output_is_a_failure_and_not_a_panic() {
     let dir = Fifo::new("unused");
-    // `generation-cache` is left out: its help is printed by the published crate.
     for (args, code) in [
         (&["--help"][..], 1),
         (&["--version"], 1),
@@ -70,6 +69,7 @@ fn lost_output_is_a_failure_and_not_a_panic() {
         (&["explainer-captions", "--help"], 1),
         (&["explainer-compose", "--help"], 1),
         (&["render-gate", "--help"], 2),
+        (&["generation-cache", "--help"], 2),
     ] {
         reports_lost_output(&mut video(dir.dir(), args), code);
     }
