@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "stratum-cost"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Estimate a job's cost from a local rate card and compare metered units with a proposed hold, offline; it pays, holds and meters nothing"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"

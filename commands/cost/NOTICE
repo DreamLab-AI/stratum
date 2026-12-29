@@ -1,0 +1,88 @@
+stratum-cost 0.2.0
+First-party Stratum command, AGPL-3.0-only, published in this repository
+on 29 December 2026. Source-only: its tests read the examples and the
+guide of the skill skills/engineering/cost-estimation, so it is checked
+in the Stratum tree and is not packed as a standalone archive. It is not
+offered as a crate: the rate card is this command's own small format,
+not a reusable one.
+
+Where it came from
+------------------
+
+The project this command was written for had an earlier first-party
+program of the same name, version 0.1.0, which was not published: one
+file of Rust under the same licence. It was read, and this command was
+written again around the same arithmetic, in four modules, with the
+limits, the refusals, the text report and the escaping added.
+
+What changed from the earlier program
+-------------------------------------
+
+- The optional second unit. The earlier card could carry a rate for one
+  unit, named by a fixed key and fixed words in the output. Here the
+  card declares the unit: `conversion` holds a label and the same two
+  whole numbers. The label is printed and has no other effect.
+- The two conversion subcommands are named for what they work out,
+  `units-for` and `sats-for`, and in the JSON report the hold in the
+  second unit is `hold_units` beside `conversion_unit`.
+- The JSON key for the part of a hold that the metered cost did not use
+  is `unused_sats`: the command returns nothing to anyone.
+- The report is text unless `--json` is given; the earlier program
+  printed JSON only.
+- A refusal exits with status 2 and an exceeded budget with 1; the
+  earlier program used 1 for both, except for a wrong command line,
+  which was 2.
+- What is printed from a card or a command line is escaped, in both
+  reports and on standard error.
+- Stricter, on purpose: a card or a job larger than 1,048,576 bytes; a
+  revision, a tier's name or a unit's label longer than 128 bytes; a
+  card, a tier, a rate or a job's line written as a JSON array of its
+  values in order, which the earlier program's reader took by accident;
+  and anything that is not a regular file.
+
+How the two were compared
+-------------------------
+
+On 29 December 2026 the earlier program was built from its source and
+its lock file, offline, in a scratch directory, and both programs were
+run over a made-up corpus: 651 cards and 9,784 command lines, from one
+seeded generator. 600 cards were valid, with prices, buffers,
+multipliers and rates drawn from small numbers and from the edges of 64
+bits, each run with four quotes, two batches of up to six lines (some
+with metered units on every line, on none or on some, some naming a
+tier the card lacks, some empty) and ten conversions; 36 were wrong in
+one way, or differed from the first only in white space, escapes or an
+absent rate; and fifteen were the stricter cases above and wrong job
+files. Each card was written twice, once in each program's form of the
+second unit, with the same numbers and, for this command, the label the
+earlier program printed.
+
+- 9,760 runs agreed: 5,565 printed the same numbers under the renamed
+  keys with status 0, 520 printed the same numbers and reported an
+  exceeded budget, and 3,675 were refused by both. For the 493 reports
+  on a card with no second unit, whose file is the same for both, the
+  digest was the same.
+- 24 runs differed, all of them among the stricter cases listed above:
+  the earlier program printed a report and this command refused. There
+  was no run in which this command printed a number the earlier program
+  did not.
+
+Where both refused, only the refusal was compared, not its wording. The
+corpus and the comparison were not kept: they need the earlier program,
+which is not published. The tests here hold the arithmetic to worked
+values and bounds instead.
+
+Dependencies
+------------
+
+clap, serde, serde_json and sha2, with the versions and checksums in
+Cargo.lock. SHA-256 is the sha2 crate's; nothing cryptographic is
+written here. tempfile is used by the tests only.
+
+Validation when published here, on Linux x86-64
+-----------------------------------------------
+
+The tests (cargo test --locked), cargo clippy with -D warnings, cargo
+fmt --check and cargo doc --no-deps. Not checked: a workspace image, a
+host, any platform but Linux x86-64, and a real rate card: every card
+the tests read is made up.

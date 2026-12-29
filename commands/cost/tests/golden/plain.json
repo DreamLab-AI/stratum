@@ -1,0 +1,28 @@
+{
+  "card_sha256": "83055eb00e8722570c6521dac0f6c9a5dd1ca65a272011e9749559dffdfbfaa2",
+  "estimate_only": true,
+  "result": {
+    "additional_sats": null,
+    "budget_sats": 36,
+    "conversion_unit": null,
+    "estimated_sats": 36,
+    "hold_buffer_bps": 0,
+    "hold_sats": 36,
+    "hold_units": null,
+    "lines": [
+      {
+        "actual_units": null,
+        "estimated_sats": 36,
+        "estimated_units": 3,
+        "metered_sats": null,
+        "tier": "summary",
+        "unit": "page",
+        "unit_sats": 12
+      }
+    ],
+    "metered_sats": null,
+    "unused_sats": null,
+    "within_budget": true
+  },
+  "revision": "made-up-example-2"
+}

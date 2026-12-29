@@ -1,0 +1,11 @@
+{
+  "revision": "made-up-example-1",
+  "base_sats": 4,
+  "hold_buffer_bps": 1500,
+  "tiers": {
+    "transcode": {"unit": "minute", "multiplier": 30},
+    "render": {"unit": "frame", "multiplier": 250},
+    "index": {"unit": "thousand-documents", "multiplier": 9}
+  },
+  "conversion": {"unit": "credit", "units": 3, "sats": 2}
+}

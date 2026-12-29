@@ -1,0 +1,6 @@
+Estimate only: nothing is paid, held or metered.
+card revision: made-up-example-2
+card sha256: 83055eb00e8722570c6521dac0f6c9a5dd1ca65a272011e9749559dffdfbfaa2
+line 1: review, 40 file at 7 sats = 280 sats estimated
+estimated: 280 sats
+hold: 280 sats (estimate plus 0 basis points, rounded up)
