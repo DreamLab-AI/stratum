@@ -1,0 +1,113 @@
+design-audit
+============
+
+This skill was written for Stratum on 29 December 2026 and is under this
+repository's licence, AGPL-3.0-only. It adapts no other skill.
+
+Follows its sources
+-------------------
+
+- `references/criteria.md` quotes short passages of three documents, each
+  in quotation marks, and summarises the rest in its own words:
+
+    Web Content Accessibility Guidelines (WCAG) 2.2
+    W3C Recommendation, 12 December 2024
+    https://www.w3.org/TR/2024/REC-WCAG22-20241212/
+    The document carries this notice: "Copyright (c) 2020-2024 World Wide
+    Web Consortium. W3C(R) liability, trademark and document use rules
+    apply." (the two symbols are written out here), and is published under
+    the W3C Document License, https://www.w3.org/copyright/document-license/
+
+    Human Interface Guidelines, "Accessibility" (Apple)
+    https://developer.apple.com/design/human-interface-guidelines/accessibility
+    read from the page's data file; its change log ends at June 9, 2025
+
+    Android accessibility Help, "Touch target size" (Google)
+    https://support.google.com/accessibility/android/answer/7101858?hl=en-GB
+    the British English edition, which is the one quoted (the edition
+    served without `hl` words the sentence a little differently); the
+    page shows no date
+
+  It also names Media Queries Level 5 (W3C Working Draft of 19 February
+  2026) for one media feature and quotes nothing from it.
+- Every quotation, and the number, name, level and "new in 2.2" mark of
+  each of the 32 success criteria listed, was compared by a script with
+  the text fetched on 29 December 2026. All matched.
+- `scripts/contrast.awk` implements the definitions of relative luminance
+  and contrast ratio in WCAG 2.2. The code is this skill's own. It was
+  run under mawk 1.3.4 and gawk 5.4.1, with the same output from both.
+- The outline follows the short guide the project had for this slot,
+  twelve lines that match nothing in the repositories named below: begin
+  from the primary task, the screens and the widths; compare the
+  interface with the project's own tokens; trace a keyboard-only journey
+  through the loading, empty, error and recovery states; check zoom, the
+  motion preference and narrow widths; label what was found in source
+  only and what was not tested; give each finding its component and
+  state, evidence, effect on the task, smallest change and a check that
+  can be repeated; put blocked tasks first; and, after a fix, run the
+  journey again. No sentence of that guide is here.
+- Three rules of the report are ideas the earlier references also had, in
+  other words: a change stated as property, old value and new value
+  against the project's tokens; presentation only, with anything that
+  needs different behaviour handed on; and no adjective without a
+  measurement.
+
+Differs
+-------
+
+- The five passes, the four kinds of evidence, the three levels of
+  severity, the report layout and the source checks were written here.
+- The audit claims no conformance and gives no score.
+
+Not taken
+---------
+
+The project that first wrote a skill for this slot had four reference
+files beside its guide. None of them, and no sentence, table, heading or
+layout of theirs, is here.
+
+- Two of them (an output template and a list of design principles) are
+  byte for byte the files of the `design-audit` plugin in
+  https://github.com/bencium/bencium-marketplace at commit
+  00261c116a1daa02c7ade19d9ad2a6820a75913a, and a third (a rubric) shares
+  36 of its 70 longer lines with that plugin's guide. That repository
+  added those files on 28 February 2026 and an MIT licence file on
+  30 August 2026. The same headings and sentences are also found in
+  https://github.com/vxcozy/jobs-ive-design-architect, first committed on
+  9 February 2026, which holds a guide and a README and no licence file,
+  and a skill of the same name is in
+  https://github.com/devanshuDesai/agent-skills, added on 6 February 2026
+  UTC; that repository has carried an MIT licence file from its first
+  commit, of the same day, and the skill's guide says it was inspired by
+  a prompt from an account on X. Which of these wrote the text
+  first, and on what terms, was not established, so it is not carried.
+- The fourth (a table of fifteen named "lenses") said it was adapted from
+  https://github.com/pbakaus/impeccable (Apache-2.0), gave no commit, and
+  depended on two skills that are not published. Its fifteen names are
+  that project's command names. It is not carried and this skill has no
+  such table.
+- That earlier text's persona, its three phases named for polish, its
+  claims about what feels "premium", and its example figures. One example
+  gave contrast ratios of 3.8:1 and 8.6:1 for #6B7280 and #2563EB with
+  white; computed by `scripts/contrast.awk` they are 4.83:1 and 5.16:1.
+  Neither colour is used in this skill.
+
+Not checked
+-----------
+
+- No audit has been run by this method on a real interface.
+- The source checks were run on files made to contain the cases, with
+  GNU grep 3.8 and with the ugrep 7.8.4 that a coding harness supplies in
+  place of `grep` (started with `--ignore-files --hidden -I`, so it skips
+  files a `.gitignore` names), and the script with mawk 1.3.4 and gawk
+  5.4.1. No other grep or awk.
+- Nothing was rendered. The passes that need a browser are described and
+  were not performed.
+- Only the passages quoted or summarised were read in the three documents.
+  The Material Design guidelines that the Android page refers to were not
+  read.
+
+W3C, WCAG, Apple, iOS, iPadOS, macOS, watchOS, visionOS, tvOS, Android,
+Google and Material Design are named to identify documents and platforms.
+None of their owners is affiliated with this project or has reviewed this
+skill.

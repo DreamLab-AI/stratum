@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>daisyUI sample</title>
+    <link href="./out.css" rel="stylesheet" />
+  </head>
+  <body class="bg-base-200 text-base-content">
+    <!-- Drawer: the page is the drawer's content, the menu its side. -->
+    <div class="drawer lg:drawer-open">
+      <input id="site-drawer" type="checkbox" class="drawer-toggle" />
+      <div class="drawer-content">
+        <!-- Top bar -->
+        <header class="navbar bg-base-100 shadow-sm">
+          <div class="navbar-start">
+            <label for="site-drawer" class="btn btn-ghost btn-square lg:hidden" aria-label="Open the menu">
+              <span aria-hidden="true">&#9776;</span>
+            </label>
+            <a class="btn btn-ghost text-lg" href="#top">Harbour log</a>
+          </div>
+          <nav class="navbar-center" aria-label="Sections">
+            <ul class="menu menu-horizontal">
+              <li><a href="#berths">Berths</a></li>
+              <li><a class="menu-active" href="#tides" aria-current="page">Tides</a></li>
+            </ul>
+          </nav>
+          <div class="navbar-end">
+            <!-- Theme controller: the checked input's value names the theme. -->
+            <label class="label">
+              Dark
+              <input type="checkbox" value="dark" class="toggle theme-controller" />
+            </label>
+          </div>
+        </header>
+
+        <main id="top" class="mx-auto max-w-3xl space-y-6 p-4 dark:p-6">
+          <!-- Buttons -->
+          <section class="flex flex-wrap gap-2" aria-label="Buttons">
+            <button class="btn">Moor</button>
+            <button class="btn btn-primary">Book a berth</button>
+            <button class="btn btn-secondary">Ask the harbour office</button>
+            <button class="btn btn-accent">Tide times</button>
+            <button class="btn btn-neutral">Harbour rules</button>
+            <button class="btn btn-info">About this berth</button>
+            <button class="btn btn-success">Booked</button>
+            <button class="btn btn-warning">Wind rising</button>
+            <button class="btn btn-error">Cancel the booking</button>
+            <button class="btn btn-outline btn-primary">Change dates</button>
+            <button class="btn btn-soft btn-primary">Add a note</button>
+            <button class="btn btn-dash">Draft</button>
+            <button class="btn btn-ghost">Skip</button>
+            <a class="btn btn-link" href="#top">Read the rules</a>
+            <button class="btn btn-xs">xs</button>
+            <button class="btn btn-sm">sm</button>
+            <button class="btn btn-md">md</button>
+            <button class="btn btn-lg">lg</button>
+            <button class="btn btn-xl">xl</button>
+            <button class="btn btn-wide">Pay harbour dues</button>
+            <button class="btn btn-circle" aria-label="Add">+</button>
+            <button class="btn btn-active">Selected</button>
+            <button class="btn" disabled>Not open yet</button>
+            <a class="btn btn-disabled" role="link" aria-disabled="true" tabindex="-1">Charts, not yet</a>
+            <button class="btn btn-block">Find a berth</button>
+          </section>
+
+          <!-- Status and feedback -->
+          <section class="space-y-2" aria-label="Feedback">
+            <div role="status" class="alert alert-info"><span>Tide tables were updated.</span></div>
+            <div role="status" class="alert alert-success alert-soft"><span>Berth 4 is booked.</span></div>
+            <div role="status" class="alert alert-warning alert-outline"><span>Wind is rising.</span></div>
+            <div role="alert" class="alert alert-error alert-vertical sm:alert-horizontal"><span>The booking failed.</span></div>
+            <span class="badge">3 new</span>
+            <span class="badge badge-primary badge-sm">Open</span>
+            <span class="badge badge-outline badge-error">Closed</span>
+            <span class="loading loading-spinner loading-sm" role="status" aria-label="Loading"></span>
+            <progress class="progress progress-primary w-56" value="40" max="100">40%</progress>
+            <div class="skeleton h-4 w-40"></div>
+          </section>
+
+          <!-- Card -->
+          <article id="berths" class="card card-border bg-base-100">
+            <div class="card-body">
+              <h2 class="card-title">Berth 4</h2>
+              <p>Twelve metres, shore power, fresh water.</p>
+              <div class="card-actions justify-end">
+                <button class="btn btn-primary" onclick="confirm_booking.showModal()">Book</button>
+              </div>
+            </div>
+          </article>
+          <article class="card card-sm card-dash bg-base-100">
+            <div class="card-body"><p>A compact card with a dashed border.</p></div>
+          </article>
+
+          <!-- Modal on the native dialog element -->
+          <dialog id="confirm_booking" class="modal modal-bottom sm:modal-middle" aria-labelledby="confirm_booking_title">
+            <div class="modal-box">
+              <h2 id="confirm_booking_title" class="text-lg font-bold">Book berth 4?</h2>
+              <p class="py-2">The booking can be cancelled until noon.</p>
+              <div class="modal-action">
+                <form method="dialog">
+                  <button class="btn">Cancel</button>
+                  <button class="btn btn-primary" value="book">Book</button>
+                </form>
+              </div>
+            </div>
+            <form method="dialog" class="modal-backdrop"><button>Close</button></form>
+          </dialog>
+
+          <!-- Form -->
+          <form class="card bg-base-100" aria-label="Booking details">
+            <div class="card-body">
+              <fieldset class="fieldset">
+                <legend class="fieldset-legend">Vessel</legend>
+                <label class="label" for="vessel-name">Name</label>
+                <input id="vessel-name" type="text" class="input validator" required minlength="2" />
+                <p class="validator-hint">Give a name of two characters or more.</p>
+
+                <label class="label" for="vessel-length">Length in metres</label>
+                <input id="vessel-length" type="number" class="input input-sm" min="2" max="40" />
+
+                <label class="label" for="vessel-kind">Kind</label>
+                <select id="vessel-kind" class="select">
+                  <option>Sail</option>
+                  <option>Motor</option>
+                </select>
+
+                <label class="label" for="vessel-notes">Notes</label>
+                <textarea id="vessel-notes" class="textarea"></textarea>
+
+                <label class="label" for="vessel-papers">Papers</label>
+                <input id="vessel-papers" type="file" class="file-input" />
+
+                <label class="label"><input type="checkbox" class="checkbox" /> Shore power</label>
+                <label class="label"><input type="radio" name="stay" class="radio" checked /> One night</label>
+                <label class="label"><input type="radio" name="stay" class="radio" /> A week</label>
+                <label class="label"><input type="checkbox" class="toggle" /> Send a reminder</label>
+
+                <label class="label" for="vessel-draught">Draught</label>
+                <input id="vessel-draught" type="range" class="range range-primary" min="0" max="5" />
+
+                <label class="label" for="vessel-mail">Email</label>
+                <input id="vessel-mail" type="email" class="input input-error" aria-invalid="true" aria-describedby="vessel-mail-error" />
+                <p id="vessel-mail-error" class="text-error">This address has no domain.</p>
+              </fieldset>
+              <label class="input">
+                <span class="label">Call sign</span>
+                <input type="text" />
+              </label>
+              <div class="join">
+                <input class="input join-item" aria-label="Search berths" />
+                <button class="btn join-item">Search</button>
+              </div>
+            </div>
+          </form>
+
+          <!-- Tabs, table, list -->
+          <div role="tablist" class="tabs tabs-border">
+            <a role="tab" class="tab tab-active" aria-selected="true">Today</a>
+            <a role="tab" class="tab" aria-selected="false">Tomorrow</a>
+          </div>
+          <div class="overflow-x-auto">
+            <table id="tides" class="table table-zebra">
+              <caption class="sr-only">Tides today</caption>
+              <thead><tr><th scope="col">Time</th><th scope="col">Height</th></tr></thead>
+              <tbody>
+                <tr class="hover:bg-base-300"><td>04:10</td><td>1.2 m</td></tr>
+                <tr><td>10:25</td><td>4.8 m</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul class="list rounded-box bg-base-100">
+            <li class="list-row"><span>Berth 2</span><span class="status status-success" role="img" aria-label="Free"></span></li>
+            <li class="list-row"><span>Berth 3</span><span class="status status-error" role="img" aria-label="Taken"></span></li>
+          </ul>
+          <div class="tooltip" data-tip="Chart datum"><button class="btn btn-sm">CD</button></div>
+
+          <!-- A surface colour with its content colour -->
+          <section class="grid gap-2 sm:grid-cols-3" aria-label="Colour pairs">
+            <div class="rounded-box bg-primary p-4 text-primary-content">Primary</div>
+            <div class="rounded-box bg-neutral p-4 text-neutral-content">Neutral</div>
+            <div class="rounded-box border border-base-300 bg-base-100 p-4 text-base-content">Base</div>
+          </section>
+
+          <!-- A theme on one element, and a theme inside it -->
+          <section data-theme="harbour" class="rounded-box bg-base-100 p-4 text-base-content">
+            <button class="btn btn-primary">The custom theme</button>
+            <div data-theme="nord" class="rounded-box bg-base-100 p-4">
+              <button class="btn btn-primary">A built-in theme inside it</button>
+            </div>
+          </section>
+
+          <!-- A fixed bar at the foot of a small screen -->
+          <nav class="dock dock-sm lg:hidden" aria-label="Quick links">
+            <a class="dock-active" href="#berths" aria-current="true"><span class="dock-label">Berths</span></a>
+            <a href="#tides"><span class="dock-label">Tides</span></a>
+          </nav>
+        </main>
+      </div>
+      <div class="drawer-side">
+        <label for="site-drawer" class="drawer-overlay" aria-label="Close the menu"></label>
+        <ul class="menu min-h-full w-64 bg-base-100">
+          <li class="menu-title">Harbour</li>
+          <li><a href="#berths">Berths</a></li>
+          <li><a href="#tides">Tides</a></li>
+          <li class="menu-disabled"><a aria-disabled="true">Charts</a></li>
+        </ul>
+      </div>
+    </div>
+  </body>
+</html>

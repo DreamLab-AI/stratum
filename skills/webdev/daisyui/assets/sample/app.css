@@ -1,0 +1,48 @@
+/* Sample entry file for the daisyui skill. Built with tailwindcss 4.3.5,
+   @tailwindcss/cli 4.3.5 and daisyui 5.8.3; see references/checked.md. */
+@import "tailwindcss";
+
+@plugin "daisyui" {
+  themes: nord, light --default, dark --prefersdark;
+}
+
+/* A new theme defines every variable: nothing is inherited for a new name. */
+@plugin "daisyui/theme" {
+  name: "harbour";
+  default: false;
+  prefersdark: false;
+  color-scheme: light;
+
+  --color-base-100: oklch(98% 0.01 230);
+  --color-base-200: oklch(95% 0.015 230);
+  --color-base-300: oklch(90% 0.02 230);
+  --color-base-content: oklch(24% 0.03 240);
+  --color-primary: oklch(45% 0.13 245);
+  --color-primary-content: oklch(98% 0.01 245);
+  --color-secondary: oklch(55% 0.1 195);
+  --color-secondary-content: oklch(98% 0.01 195);
+  --color-accent: oklch(75% 0.15 75);
+  --color-accent-content: oklch(22% 0.04 75);
+  --color-neutral: oklch(32% 0.03 240);
+  --color-neutral-content: oklch(96% 0.01 240);
+  --color-info: oklch(62% 0.13 235);
+  --color-info-content: oklch(18% 0.03 235);
+  --color-success: oklch(62% 0.15 150);
+  --color-success-content: oklch(18% 0.03 150);
+  --color-warning: oklch(80% 0.15 85);
+  --color-warning-content: oklch(22% 0.04 85);
+  --color-error: oklch(58% 0.2 25);
+  --color-error-content: oklch(98% 0.01 25);
+
+  --radius-selector: 0.5rem;
+  --radius-field: 0.25rem;
+  --radius-box: 0.5rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+/* Let Tailwind's dark: variant follow the daisyUI dark theme. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));

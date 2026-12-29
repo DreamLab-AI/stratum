@@ -32,3 +32,16 @@ name = "modern-web-guidance"
 action = "keep"
 class = "toolchain"
 commands = ["node", "stratum-web-guidance"]
+
+# A guide to a third-party CSS component library (daisyUI 5, MIT) for
+# Tailwind CSS 4, written here; it carries nothing of either. No command is
+# declared: reading and reviewing markup needs none, and the build it asks
+# for is the project's own, with whatever Node, bundler or standalone
+# Tailwind executable that project uses. Declaring `node` would mark the
+# guide unusable in a workspace that reviews such a project without one.
+# Installing the packages reaches registry.npmjs.org; the guide installs
+# nothing unasked, so no host is named.
+[[skill]]
+name = "daisyui"
+action = "keep"
+class = "prompt"
