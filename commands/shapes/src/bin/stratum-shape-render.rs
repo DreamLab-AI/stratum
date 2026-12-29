@@ -162,6 +162,19 @@ fn bob_reference(topic: &str, timeout: Duration) -> Result<String> {
     Ok(report.stdout)
 }
 
+/// The model, and after it the lines for Bob alone.
+fn script_text(script: &Path, scene: Option<&Path>) -> Result<String> {
+    let mut text = String::new();
+    for path in std::iter::once(script).chain(scene) {
+        text.push_str(
+            &stratum_safe_io::read_to_string(path)
+                .with_context(|| format!("cannot read {}", path.display()))?,
+        );
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
     let (Some(script_arg), Some(out_arg)) = (&args.script, &args.out) else {
         bail!("give a model and an output picture");
@@ -197,8 +210,7 @@ fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
     let timeout = Duration::from_secs(args.timeout);
     let bob = find_bob()?;
 
-    let mut text = stratum_safe_io::read_to_string(&script)
-        .with_context(|| format!("cannot read {}", script.display()))?;
+    let text = script_text(&script, args.scene_file.as_deref())?;
 
     // Sculta first: a model it rejects is not shown to Bob at all.
     let sculta_parts = if args.no_compare {
@@ -220,14 +232,6 @@ fn render(args: &Args) -> Result<std::result::Result<PathBuf, Refusal>> {
         }
     };
 
-    if let Some(scene) = &args.scene_file {
-        text.push('\n');
-        text.push_str(
-            &stratum_safe_io::read_to_string(scene)
-                .with_context(|| format!("cannot read {}", scene.display()))?,
-        );
-    }
-    text.push('\n');
     // Bob sees one private directory holding the combined script, and writes
     // its picture there. The directory is removed when this function returns.
     let scratch = tempfile::Builder::new()
@@ -364,6 +368,37 @@ fn main() -> ExitCode {
         Err(error) => {
             errln!("stratum-shape-render: {error:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use stratum_safe_io::probe::Fifo;
+
+    /// Neither engine is needed: this is the text before Bob is given it.
+    #[test]
+    fn a_named_pipe_for_either_script_is_refused_in_time() {
+        let pipe = Fifo::new("pipe");
+        let model = pipe.dir().join("model");
+        let scene = pipe.dir().join("scene");
+        std::fs::write(&model, "model").unwrap();
+        std::fs::write(&scene, "scene").unwrap();
+        assert_eq!(script_text(&model, None).unwrap(), "model\n");
+        assert_eq!(script_text(&model, Some(&scene)).unwrap(), "model\nscene\n");
+        for (script, scene) in [(pipe.path(), None), (&model, Some(pipe.path()))] {
+            let (script, scene) = (script.to_owned(), scene.map(Path::to_owned));
+            let (done, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                let read = script_text(&script, scene.as_deref());
+                done.send(read.map_err(|error| format!("{error:#}")))
+            });
+            let read = wait.recv_timeout(Duration::from_secs(20));
+            let error = read.expect("the read waited for a writer").unwrap_err();
+            let path = pipe.path().display();
+            assert_eq!(error, format!("cannot read {path}: not a regular file"));
         }
     }
 }

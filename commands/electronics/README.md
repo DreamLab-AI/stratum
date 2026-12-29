@@ -25,7 +25,7 @@ stratum-spice filter.cir --out results --expect corner=1500..1700
 
 | Option | Meaning |
 |---|---|
-| `--out DIR` | Write `run.log`, `run.raw` (ASCII), one CSV for each analysis and `summary.json` into `DIR`, replacing files of those names |
+| `--out DIR` | Write `run.log`, `run.raw` (ASCII), one CSV for each analysis and `summary.json` into `DIR`, replacing files of those names. Anything else of those names, such as a named pipe, is refused and not waited for |
 | `--include DIR` | A directory of model files that `.include` and `.lib` lines may read. Repeatable. A path with spaces, quotes or brackets is refused |
 | `--expect NAME=LOW..HIGH` | A bound the result must meet; `LOW..` and `..HIGH` leave one side open. `NAME` is a `.measure` result, or a quantity of an operating point such as `v(out)`. Repeatable |
 | `--timeout SECONDS` | Stop the run after this long. Default 60 |
@@ -37,7 +37,7 @@ The JSON is printed before `DIR` is written. It has `ok`, the ngspice version, a
 | Exit status | Meaning |
 |---|---|
 | 0 | The run was clean and every bound was met |
-| 1 | It could not start: a usage error, no ngspice, an unreadable netlist, or a sandbox the kernel refused |
+| 1 | It could not start: a usage error, no ngspice, an unreadable netlist, or a sandbox the kernel refused. Or the JSON could not be printed, and then `DIR` is not written; or `DIR` could not be written after it |
 | 2 | The simulation failed: ngspice reported an error, produced no analysis, or ran out of time. The JSON says why |
 | 3 | The simulation ran and a bound was not met, or names no result |
 

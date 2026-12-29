@@ -235,17 +235,13 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 /// Open the regular file `path`, links followed, and refuse anything else without waiting: a
 /// plain open of a FIFO that nobody writes to would never return.
 fn open_regular(path: &Path) -> std::io::Result<fs::File> {
-    let regular = |meta: fs::Metadata| {
-        if meta.is_file() {
-            return Ok(());
-        }
-        Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "not a regular file",
-        ))
-    };
     // The name first, because opening a device can have an effect; then what was opened.
-    regular(fs::metadata(path)?)?;
+    regular(&fs::metadata(path)?)?;
+    open_unseen(path)
+}
+
+/// The open itself, for a name that may no longer be what it was.
+fn open_unseen(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -255,8 +251,18 @@ fn open_regular(path: &Path) -> std::io::Result<fs::File> {
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
     let file = options.read(true).open(path)?;
-    regular(file.metadata()?)?;
+    regular(&file.metadata()?)?;
     Ok(file)
+}
+
+fn regular(meta: &fs::Metadata) -> std::io::Result<()> {
+    if meta.is_file() {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        ErrorKind::InvalidInput,
+        "not a regular file",
+    ))
 }
 
 /// Lower-case hex SHA-256 of everything `reader` yields, streamed.
@@ -1389,6 +1395,26 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The case a look at the name cannot catch: the name has become a FIFO by the time it
+    /// is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_put_there_after_the_look_is_not_waited_for() {
+        let s = Scratch::new("gc-late-fifo");
+        let pipe = s.path("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|status| status.success()) {
+            // No `mkfifo` program here: nothing to open.
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(open_unseen(&pipe).map(|_| ())));
+        let opened = wait
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the open waited for a writer");
+        assert_eq!(opened.unwrap_err().to_string(), "not a regular file");
     }
 
     const UNSET: &str = "GENERATION_CACHE_TEST_NEVER_SET";

@@ -784,10 +784,10 @@ fn run(cmd: Cmd) -> Outcome {
             let o = scoring::analyse_trajectory(&entries, regression_threshold)
                 .map_err(fail(3))?
                 .ok_or_else(none)?;
-            out!("{}", o.text).map_err(lost(1))?;
+            out!("{}", o.text).map_err(lost(3))?;
             if let Some(rp) = report_path {
                 write_json(&rp, &o.report).map_err(fail(1))?;
-                outln!("Report written to: {}", rp.display()).map_err(lost(1))?;
+                outln!("Report written to: {}", rp.display()).map_err(lost(3))?;
             }
             Ok(o.exit)
         }
