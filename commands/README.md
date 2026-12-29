@@ -58,6 +58,13 @@ Rust packages must also pass from the extracted archive. CI compares the bundled
 
 A command does not wait on a named pipe given where it wants an input file. It refuses anything but a regular file, so a process substitution (`<(...)`) or a piped `/dev/stdin`, which some commands used to read, is refused too: use `-` where the command offers it, or a file. A standard output or standard error that is full or has no reader does not make it panic: a lost message leaves the exit status as it was, and a lost result is a failure with the command's ordinary error status, unless its README says otherwise. Help printed by the argument parser is the exception and ends with 0. This is true of the commands in this tree and of `stratum-usage` 0.2.1 on crates.io; its version 0.2.0 can panic with status 101 when its report cannot be written. [`safe-io`](safe-io/README.md) has the functions for both and the helpers to test them.
 
+The `commands-supply-chain` job runs `cargo deny` over the lock file of every command that has a manifest at the top of its directory. It fails on a licence, a ban or a source that the policy does not allow. It reports security and maintenance advisories and yanked crates in full, with a warning for each command, and does not fail on them, because what to do about the known ones is not decided ([D36, open points](../docs/design/addons.md)). **A green job does not mean that there is no advisory: read its warnings.** No advisory is ignored. The policy is [`deny.toml`](deny.toml), which has no exception. `toprank` has [one of its own](toprank/deny.toml) with four licence exceptions, for it alone, and a date after which the `supply-chain` job fails. `statcraft` is not covered; check it by hand on the workspace that `make prepare` assembles. To repeat the two checks for one command, from the repository root:
+
+```sh
+cargo deny --locked --manifest-path commands/usage/Cargo.toml --config commands/deny.toml check licenses bans sources
+cargo deny --locked --manifest-path commands/usage/Cargo.toml --config commands/deny.toml check advisories
+```
+
 A test that drives an external tool (a TeX distribution, a scanner) is marked ignored, so CI reports it as not run instead of failing or passing silently. Run those where the tools are installed with `cargo test --locked -- --include-ignored`; each command's README says which tools.
 
 ```sh

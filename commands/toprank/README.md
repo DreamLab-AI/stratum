@@ -67,4 +67,4 @@ It applies no stylesheet and runs no script, so content hidden by CSS counts as 
 
 ## Licence
 
-MIT; see [LICENSE-MIT](LICENSE-MIT) and [NOTICE](NOTICE). Source only: the package is not published to crates.io.
+MIT; see [LICENSE-MIT](LICENSE-MIT) and [NOTICE](NOTICE). Source only: the package is not published to crates.io. The HTML parser brings four crates under MPL-2.0 (`cssparser`, `cssparser-macros`, `dtoa-short` and `selectors`), used unchanged. If you give someone a built program, send [NOTICE](NOTICE) with it: it says where the source of those four is, as section 3.2 of that licence asks.

@@ -26,6 +26,25 @@ and a comparison of two 28-day windows. No TopRank code is included, and
 this command reads a file where that script called Google. TopRank's
 authors are not affiliated with this project.
 
+Third-party crates under the Mozilla Public License 2.0. The scraper crate
+(itself ISC) brings four, at the versions in Cargo.lock, used unchanged:
+
+  cssparser 0.38.0         https://github.com/servo/rust-cssparser
+                           commit d128a90e1203fc4afb959420d6dc5e24f77a3191
+  cssparser-macros 0.7.1   the same repository and commit, directory macros
+  dtoa-short 0.3.5         https://github.com/upsuper/dtoa-short
+                           commit 2d905cdb8b2e08163dc0d015f529877fe657b4ef
+  selectors 0.41.0         https://github.com/servo/stylo
+                           commit 34d25f741765a0bdb894f8271852e633299352d8,
+                           directory selectors
+
+This package holds none of their source; Cargo fetches it. If you give
+someone a built program, section 3.2 of that licence asks you to tell them
+how to get the source of these crates. This list does so if it goes with the
+program, and the same source is on crates.io at
+https://crates.io/crates/NAME/VERSION. The licence is at
+https://mozilla.org/MPL/2.0/. This command's own files stay under MIT.
+
 It starts no program and makes no network request.
 
 Validation when published here, 25 December 2026, Linux 7.3 x86-64: the

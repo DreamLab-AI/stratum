@@ -1,0 +1,58 @@
+# cargo-deny policy of `toprank` alone: ../deny.toml with four licence exceptions
+# and no other difference. Change the rest in both files.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# The default for these two is "workspace": direct dependencies only. The report
+# is to be complete, so the whole tree is read.
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+version = 2
+# Permissive licences plus this project's own. Anything else fails the build
+# and needs a deliberate entry here.
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    # webpki-roots: Mozilla's root certificate list, shipped as data in the
+    # client for TLS to a public origin. A permissive data licence.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# The HTML parser (scraper) brings four crates under the Mozilla Public License
+# 2.0, for CSS selectors, which this command does not use. They are used
+# unchanged from crates.io, and the licence is copyleft by file: it covers those
+# crates' files and not this command's.
+# Approved by the owner on 29 December 2026, temporary, for this command alone:
+# review again by 2027-03-29, and by then look at replacing them. NOTICE says
+# where their source is.
+exceptions = [
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    { crate = "cssparser-macros", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    { crate = "selectors", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal crates that are never published depend on siblings by path only.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
