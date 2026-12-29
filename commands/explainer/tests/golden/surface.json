@@ -1,0 +1,61 @@
+{
+  "check": "surface",
+  "interface_files": 4,
+  "not_read": [],
+  "note": "Read from the source as text, and not from the running product: words built at run time are missing, and words behind a setting are included.",
+  "routes": [
+    {
+      "file": "app/page.tsx",
+      "found": {
+        "components": [
+          "src/form.tsx"
+        ],
+        "words": {
+          "buttons": {
+            "not_shown": 0,
+            "shown": [
+              "Start now"
+            ]
+          },
+          "field labels": {
+            "not_shown": 0,
+            "shown": [
+              "Seconds"
+            ]
+          },
+          "headings": {
+            "not_shown": 0,
+            "shown": [
+              "Kitchen timer"
+            ]
+          },
+          "sentences": {
+            "not_shown": 0,
+            "shown": [
+              "The timer could not be started."
+            ]
+          },
+          "titles and placeholders": {
+            "not_shown": 0,
+            "shown": [
+              "Caf&eacute; caf\u00e9"
+            ]
+          }
+        }
+      },
+      "kind": "page",
+      "route": "/"
+    },
+    {
+      "file": "app/api/timers/route.ts",
+      "found": {
+        "methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "kind": "endpoint",
+      "route": "/api/timers"
+    }
+  ]
+}

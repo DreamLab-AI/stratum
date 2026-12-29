@@ -1,0 +1,9 @@
+/ page app/page.tsx
+  headings: "Kitchen timer"
+  buttons: "Start now"
+  field labels: "Seconds"
+  titles and placeholders: "Caf&eacute; caf\u{e9}"
+  sentences: "The timer could not be started."
+/api/timers endpoint app/api/timers/route.ts
+  GET, POST
+1 page, 0 frames, 1 endpoint in 4 interface files. Read from the source as text, and not from the running product: words built at run time are missing, and words behind a setting are included.

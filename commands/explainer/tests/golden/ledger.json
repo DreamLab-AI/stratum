@@ -1,0 +1,54 @@
+{
+  "check": "ledger",
+  "faults": [
+    {
+      "line": 4,
+      "reason": "not in the file, which has 12 lines",
+      "reference": "src/lanes.ts:13-13"
+    },
+    {
+      "line": 5,
+      "reason": "the part after the colon is not 3, 3-5 or 3-5,9",
+      "reference": "src/lanes.ts:x"
+    },
+    {
+      "line": 6,
+      "reason": "not a relative path inside the root",
+      "reference": "../docs/index.md:1"
+    }
+  ],
+  "not_read_as_references": [
+    {
+      "line": 7,
+      "text": "key: value"
+    },
+    {
+      "line": 7,
+      "text": "https://example.org:80/"
+    }
+  ],
+  "note": "The lines exist. Whether they say what the claim says is for a reader to judge.",
+  "ranges": [
+    {
+      "end": 3,
+      "line": 3,
+      "lines_not_shown": 0,
+      "path": "src/lanes.ts",
+      "start": 2,
+      "text": [
+        "export function routeLane(a) {",
+        "  const target = 1;"
+      ]
+    },
+    {
+      "end": 7,
+      "line": 3,
+      "lines_not_shown": 0,
+      "path": "src/lanes.ts",
+      "start": 7,
+      "text": [
+        "const MAX_LANES = 3;"
+      ]
+    }
+  ]
+}

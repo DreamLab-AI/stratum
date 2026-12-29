@@ -1,0 +1,53 @@
+stratum-explainer 0.1.0
+First-party Stratum command, AGPL-3.0-only. Source-only: its tests run
+the commands printed in the skill skills/engineering/explainer, so it is
+checked in the Stratum tree and is not packed as a standalone archive.
+
+Nothing of anyone else's is carried in this directory. The crates it is
+built with are named with their versions and checksums in Cargo.lock, and
+each comes under its own licence: pulldown-cmark, quick-xml, regex, rustix
+and serde_json directly, and tempfile for the tests.
+
+Two ideas that came from elsewhere
+----------------------------------
+
+The practice of holding an explanation of a repository to a list of
+named gates, agreed first and reported one by one, was met in
+
+    https://github.com/stuinfla/Repo-Explainer
+    read at commit 6cf4f40db8990812d1bdd784e5d59e0cac013e06
+
+whose package.json has "license": "MIT" and which has no licence file.
+One of the questions in its gates asks whether somebody who knows
+nothing of the subject could explain it back; the cold reading in the
+skill's list is of that kind.
+
+The practice of testing an explanation by the questions a newcomer asks,
+in order, was met there too, as its "comprehension arc". The six points
+in the skill's references/readers.md were written for the skill.
+
+No file, passage or line of that project is in this command or in the
+skill, and the list of checks in the skill was written for it. That
+project is not affiliated with Stratum and has not reviewed either.
+
+What it replaces
+----------------
+
+This command was ported from unpublished first-party programs. Both were
+run over made-up documents. The behaviour that README.md describes is
+the published one, and it differs from theirs in these ways among
+others:
+
+  - a ledger is read to its end and every fault is reported, not only
+    the first;
+  - citations are read from Markdown links, so one in a code block is
+    not counted and one through a link definition is;
+  - a name is matched whole, so lines that hold only a longer name or a
+    longer route with this one in it do not pass;
+  - a link that leads to no heading, out of the documents or through a
+    symbolic link is a fault;
+  - the list of phrases is general and holds no rule about dashes;
+  - Git is not started, so nothing is said of what has changed since a
+    revision;
+  - the site's drawings pass a list of what may be in them, and a build
+    with something to look at exits with status 1.

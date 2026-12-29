@@ -1,0 +1,1 @@
+no diagram directory: looked for docs/diagrams, docs/diagram, docs/architecture/diagrams, docs/design/diagrams, diagrams

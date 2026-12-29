@@ -1,0 +1,12 @@
+docs/index.md:14: self: this page
+docs/index.md:14: filler: delves
+docs/index.md:14: emphasis: the actual renderer
+docs/index.md:14: evidence: verified
+docs/index.md:14: filler: leverage
+docs/index.md: 51 words
+docs/how-to/run.md: 14 words
+self: the document talks about itself
+evidence: how a claim was checked, which belongs in the ledger
+emphasis: a word that asks for trust: name the thing alone
+filler: words that can go
+5 phrases to look at

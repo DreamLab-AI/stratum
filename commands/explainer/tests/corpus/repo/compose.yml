@@ -1,0 +1,7 @@
+services:
+  web:
+    image: made-up
+  db-main:
+    image: made-up
+volumes:
+  data:

@@ -1,0 +1,10 @@
+index.md:8: a link is shown as plain words: src:src/lanes.ts#3: the part after # is not L3 or L3-L5
+index.md:16: a link is shown as plain words: how-to/run.md#third-step: no heading there has that fragment
+index.md:16: a link is shown as plain words: gone.md: no such file
+index.md:16: a link is shown as plain words: javascript:alert(1): only http, https, mailto and src addresses are used
+index.md:16: a link is shown as plain words: ../repo/compose.yml: the path climbs out of the documents
+index.md:18: a picture has no alternative text: picture.svg
+index.md:18: a picture is left out: act.svg: the drawing is held back: it holds the element script
+index.md:18: a picture is left out: https://example.org/p.png: a picture is not loaded from another host
+index.md:20: a mermaid diagram has no picture directly before it, so a reader sees its source
+3 pages and 1 picture written, first page contents.html, 9 places to look at, 1 comment left out. No page was opened in a browser.

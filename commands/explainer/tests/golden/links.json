@@ -1,0 +1,47 @@
+{
+  "check": "links",
+  "documents": 2,
+  "external_not_opened": 1,
+  "faults": [
+    {
+      "file": "index.md",
+      "line": 8,
+      "link": "src:src/lanes.ts#3",
+      "reason": "the part after # is not L3 or L3-L5"
+    },
+    {
+      "file": "index.md",
+      "line": 16,
+      "link": "how-to/run.md#third-step",
+      "reason": "no heading there has that fragment"
+    },
+    {
+      "file": "index.md",
+      "line": 16,
+      "link": "gone.md",
+      "reason": "no such file"
+    },
+    {
+      "file": "index.md",
+      "line": 16,
+      "link": "javascript:alert(1)",
+      "reason": "only http, https, mailto and src addresses are used"
+    },
+    {
+      "file": "index.md",
+      "line": 16,
+      "link": "../repo/compose.yml",
+      "reason": "the path climbs out of the documents"
+    },
+    {
+      "file": "index.md",
+      "line": 18,
+      "link": "https://example.org/p.png",
+      "reason": "a picture is not loaded from another host"
+    }
+  ],
+  "faults_not_listed": 0,
+  "local": 6,
+  "not_read": [],
+  "source": 15
+}
