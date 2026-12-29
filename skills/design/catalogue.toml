@@ -19,3 +19,14 @@ name = "ui-ux-reference"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-uiux"]
+
+# An audit method for an existing interface, written here: source checks,
+# a contrast calculation and WCAG 2.2 criteria quoted by number. Its
+# commands use `grep`, `awk` and the ordinary text tools, which the
+# workspace image's Debian base is expected to carry (no image was
+# checked), so none is declared. The checks that need a browser are conditional in
+# the guide and no browser is required.
+[[skill]]
+name = "design-audit"
+action = "keep"
+class = "prompt"

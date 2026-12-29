@@ -1,0 +1,122 @@
+daisyui: notice
+===============
+
+This skill is a guide to a third-party library. It was written for Stratum
+on 29 December 2026 and is under this repository's licence, AGPL-3.0-only.
+
+The library it describes:
+
+    daisyUI
+    https://github.com/saadeghi/daisyui
+    tag v5.8.3, commit 42c76795161d81b723988e5b7848c07697abbce0
+    npm package daisyui 5.8.3 (published 26 November 2026; the registry
+    records the same commit as its gitHead), MIT License
+
+It is used with Tailwind CSS (https://github.com/tailwindlabs/tailwindcss),
+npm packages tailwindcss 4.3.5 and @tailwindcss/cli 4.3.5 (both published
+6 November 2026), MIT License. The registry was read on 29 December 2026,
+when 5.8.3 and 4.3.5 carried the tag "latest".
+
+No file, table or sentence of daisyUI's documentation or source is carried
+here, and neither project's licence file is. The examples were written for
+this guide, but they are examples of the library's interface, and lines of
+them are also lines of daisyUI's repository at that commit. Measured on
+29 December 2026 against every text file of the repository at that commit,
+comparing lines with their indentation removed:
+
+- Single lines of 20 characters or more that are also a line somewhere in
+  the repository: 21 of 146 in the sample page, 8 of 34 in its entry file,
+  15 of 133 in `references/components.md`, 13 of 82 in
+  `references/themes.md`, 4 of 40 in `references/setup.md`, 1 of 48 in
+  `references/checked.md`, none of 40 in `SKILL.md`. They are lines that
+  are no more than an element with the library's class on it
+  (`<div class="card-body">`), or one declaration of the interface
+  (`@import "tailwindcss";`, `--border: 1px;`).
+- Runs of two or more consecutive lines, fence lines, blank lines and
+  closing tags aside:
+  - the entry file's opening, two or three lines wherever an example
+    starts: `@import "tailwindcss";`, then `@plugin "daisyui";` or
+    `@plugin "daisyui" {`, then `@plugin "daisyui/theme" {`;
+  - in the example theme (`references/themes.md` and the sample's
+    `app.css`), three lines, `default: false;`, `prefersdark: false;`,
+    `color-scheme: light;`, and the last eight lines, the radius, size,
+    border, depth and noise variables in daisyUI's order: six of them in
+    a row are in one of daisyUI's own theme files and seven in another;
+  - in markup, three pairs of lines: `<div class="modal-action">` with
+    `<form method="dialog">`, `<div class="card-body">` with
+    `<fieldset class="fieldset">`, and the page's first lines (the
+    doctype, `<html lang="en" data-theme="light">`, `<head>` and the two
+    `meta` elements, in two runs of three);
+  - the two front-matter lines `---` and `name: daisyui` of `SKILL.md`.
+  No other run of two or more lines was found. An earlier draft had two
+  examples whose lines matched daisyUI's themes page for six and for four
+  lines; both were replaced.
+
+Follows daisyUI
+---------------
+
+- The class names, the names of the plugin's options, the theme names and
+  the names of the theme variables. A guide to a library must use them.
+- The forms `@plugin "daisyui" { ... }` and `@plugin "daisyui/theme" { ... }`
+  and the list of variables a theme defines, which are the library's
+  interface. The option values and the colour values in the examples are
+  this guide's own.
+- One sentence is quoted, marked as a quotation, in `references/setup.md`:
+  "You must use Tailwind CSS 4 with daisyUI 5." It is from
+  `skills/daisyui/install/SKILL.md` at the commit above.
+- The order of the guide (find the installed versions and the entry file,
+  write markup with the library's colours and native elements, build,
+  then the checks a build cannot make, then the report) is the order of
+  the short guide the project had for this slot. No sentence of that
+  guide is here.
+- Statements marked "read" in the references report, in this guide's own
+  words, what daisyUI's documentation says at that commit
+  (`packages/docs/src/routes/(routes)/docs/` for configuration, themes,
+  installation and the upgrade guide; `skills/daisyui/` for colour meanings
+  and component behaviour).
+
+Differs
+-------
+
+- Every example (the sample page, its entry file and the fragments in the
+  references) was written for this guide, on a subject, a harbour booking
+  page, that daisyUI's examples do not have. What they still share with
+  daisyUI's lines is listed above.
+- The guide adds what the library's documentation leaves to the page's
+  author: labels, accessible names, roles and error text, and a list of
+  what a build cannot show.
+- It tells the reader to run the installed command-line program and not
+  `npx`, and to install without package scripts.
+
+Not taken
+---------
+
+- daisyUI's repository holds a skill of the project's own under
+  `skills/daisyui/` (MIT), with a guide for each of its components. It is
+  not carried, adapted or summarised here. It was read as documentation,
+  for the statements marked "read".
+- daisyUI's prebuilt CDN stylesheet, its theme generator, its Tailwind Play
+  links and its framework installation guides.
+- Any component beyond the selection in `references/components.md`.
+- The text of this skill's unpublished predecessor in the project that
+  first wrote one. Of the 39 lines of code of 20 characters or more in its
+  component reference, 23 are also lines of daisyUI's repository at the
+  commit above, labels included; it carried no notice and named no
+  commit. Its custom-theme example does not build with daisyUI 5.8.3. None
+  of it is here.
+
+Not checked
+-----------
+
+- Nothing was opened in a browser. How a component behaves, how it looks,
+  and the contrast of any theme, the example theme included, are unchecked.
+- Only the Tailwind command-line program was run, on Linux x86-64 with
+  Node 22.23.3. No bundler or framework integration and no other platform.
+- No other version of either package.
+- `references/checked.md` lists what was run and what was read.
+
+"daisyUI" and "Tailwind CSS" are their authors' names for their projects
+and are used only to identify them. The skill keeps the library's name
+because it is a guide to that library and to nothing else. The authors of
+daisyUI and of Tailwind CSS are not affiliated with this project and have
+not reviewed this guide.
