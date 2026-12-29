@@ -1,13 +1,13 @@
 # Local coding usage
 
-Build this optional Linux command with `cargo build --release --locked --target x86_64-unknown-linux-musl`. Stage the resulting `stratum-usage` into a workspace image with [`stratum-skills bundle --binary`](https://github.com/DreamLab-AI/stratum/blob/main/docs/crates/stratum-skills.md#optional-workspace-commands). The [token audit skill](https://github.com/DreamLab-AI/stratum/blob/main/skills/engineering/token-audit/SKILL.md) requires only this command. Run `cargo test --locked` from this directory using the bundled synthetic transcripts.
+Build this optional Linux command with `cargo build --release --locked --target x86_64-unknown-linux-musl`. Stage the resulting `stratum-usage` into a workspace image with [`stratum-skills bundle --binary`](https://github.com/DreamLab-AI/stratum/blob/main/docs/crates/stratum-skills.md#optional-workspace-commands). The [token audit skill](https://github.com/DreamLab-AI/stratum/blob/main/skills/engineering/token-audit/SKILL.md) requires only this command. Run `cargo test --locked` from this directory using the bundled synthetic transcripts. The [changelog](CHANGELOG.md) lists what each version changed.
 
 ```sh
 stratum-usage --until 2026-01-01 --days 1 tests/fixtures
 stratum-usage --json --days 7 "$SELECTED_CLAUDE_LOGS" "$SELECTED_CODEX_LOGS"
 ```
 
-The default window covers today and six preceding UTC dates. Text tables rank by volume and show the ten largest rows. Use `--top` to adjust them. JSON includes all rows. The command scans selected regular JSONL files, including subdirectories. It skips links encountered during traversal, rejects a link as the root and scans each inode once. Use stable, member-owned directories. It reads each record into memory up to 16 MiB. Invalid or oversized lines are counted and skipped. Memory also grows with unique calls and sessions.
+The default window covers today and six preceding UTC dates. Text tables rank by volume and show the ten largest rows. Use `--top` to adjust them. JSON includes all rows. The command scans selected regular JSONL files, including subdirectories. It skips links encountered during traversal, rejects a link as the root and scans each inode once. Use stable, member-owned directories. It reads each record into memory up to 16 MiB. Invalid or oversized lines are counted and skipped. Memory also grows with unique calls and sessions. A report that cannot be written, because standard output is full or has no reader, is an error with status 1.
 
 ## Accounting
 
@@ -41,6 +41,6 @@ The mode emits JSON and defaults to 90 UTC dates, the maximum. It recomputes fro
 
 ### Scoring
 
-The report preserves the Agentbox effectiveness defaults. Give each observation weight 0.5 raised to its age in days divided by 14, measured at the end of the last UTC date. Divide the clean weight by total weight. Successful calls with stderr count as ambiguous and stay in the denominator with failures. Many compilers write ordinary progress to stderr, so compare all three counts. A clean command exit alone cannot establish task success.
+The scoring defaults are carried over from an earlier project of ours, now retired. Give each observation weight 0.5 raised to its age in days divided by 14, measured at the end of the last UTC date. Divide the clean weight by total weight. Successful calls with stderr count as ambiguous and stay in the denominator with failures. Many compilers write ordinary progress to stderr, so compare all three counts. A clean command exit alone cannot establish task success.
 
 Compute a Wilson lower bound with z = 1.96 using the weighted fraction and total weight multiplied by the ratio of sessions to samples. The uncorrected bound exposes the effect of repeated runs in one session. Treat these as ranking heuristics. At least 20 observations across at least three sessions qualify a pattern for review, even when the score is low. Use a low score to investigate failures.
