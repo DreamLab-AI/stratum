@@ -31,7 +31,9 @@
 //! `score-delta` revert). `score-delta`, `score-trajectory`, `concession-guard`
 //! and `worklog` exit 3 on an input error: a missing or non-numeric required
 //! score, an unknown severity, a non-integer round. They never default a
-//! missing value.
+//! missing value. For `score-trajectory` a missing scores directory, one with
+//! no score file and a report that cannot be written are 3 as well, because 1
+//! there means a regression or a plateau.
 
 #![deny(missing_docs)]
 

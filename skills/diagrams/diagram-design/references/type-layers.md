@@ -9,7 +9,7 @@
   1. **Index tag** on the far left (`L3`, `07`, `APPLICATION`) — mono 8–9px eyebrow.
   2. **Layer name** slightly right of center-left — sans 14–16px 600.
   3. **Sublabel / note** on the far right — mono 9–10px muted.
-- Border between layers: 1px hairline `rgba(45,49,66,0.12)`. Outer silhouette 1px ink or muted.
+- Hairlines: 1px `rule` (`rgba(45,49,66,0.12)`) between layers and along the top and bottom of the stack. No outline round the stack and none at its sides: only the focal layer has a stroke of its own. The hairline is faint by design, so the index tags and names must carry the order.
 - Fills: either alternating subtle shades (paper / paper-2) OR all paper with hairline dividers. Pick one and hold it.
 - Direction indicator on the LEFT margin (outside the stack): small up/down arrow + mono label (`abstraction ↑`, `packets ↓`).
 - Accent on **one** focal layer (stroke + subtle tint fill) — the bottleneck, the pay-rent layer, the one under discussion.

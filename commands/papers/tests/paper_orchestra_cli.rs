@@ -750,9 +750,37 @@ fn score_trajectory_fails_closed_and_ignores_the_old_file_name() {
     // scores.json is not a documented name.
     let e = d.path().join("empty");
     write(&e.join("iter0/scores.json"), &score_doc(50.0));
-    assert_eq!(code(&po(&["score-trajectory", "--scores-dir", s(&e)])), 1);
+    assert_eq!(code(&po(&["score-trajectory", "--scores-dir", s(&e)])), 3);
     let h = po(&["score-trajectory", "--help"]);
     assert!(out(&h).contains("score.json") && out(&h).contains("review.json"));
+}
+
+/// 1 is a regression or a plateau, so scores that are not there are 3.
+#[test]
+fn score_trajectory_does_not_call_missing_scores_a_regression() {
+    let d = tempfile::tempdir().unwrap();
+    let (absent, empty) = (d.path().join("absent"), d.path().join("empty"));
+    std::fs::create_dir_all(empty.join("iter0")).unwrap();
+    for (dir, says) in [
+        (&absent, "scores-dir not found"),
+        (&empty, "No iterN/score.json"),
+    ] {
+        let o = po(&["score-trajectory", "--scores-dir", s(dir)]);
+        assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains(says), "{}", err(&o));
+        assert_eq!(out(&o), "");
+    }
+    // Two sound iterations and a report path that cannot be written.
+    let dir = d.path().join("scores");
+    write(&dir.join("iter0/score.json"), &score_doc(50.0));
+    write(&dir.join("iter1/score.json"), &score_doc(60.0));
+    let report = dir.join("iter0/score.json/report.json");
+    let args = ["score-trajectory", "--scores-dir", s(&dir), "--report-path"];
+    let o = po(&[&args[..], &[s(&report)]].concat());
+    assert_eq!(code(&o), 3, "{}{}", out(&o), err(&o));
+    // A real regression is still 1.
+    write(&dir.join("iter1/score.json"), &score_doc(40.0));
+    assert_eq!(code(&po(&["score-trajectory", "--scores-dir", s(&dir)])), 1);
 }
 
 #[test]

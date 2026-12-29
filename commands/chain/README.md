@@ -13,7 +13,7 @@ Build on Linux with Rust 1.89 or newer and `cargo build --release --locked`. Put
 | `take STATE --checkpoint DIGEST --worker LABEL` | Reserve the next step and emit a JSON packet with its task, input and ticket. |
 | `finish STATE --ticket DIGEST OUTPUT` | Accept one complete result and advance. |
 | `recover STATE --ticket DIGEST --reason TEXT` | Record why an interrupted claim was released and invalidate its ticket. |
-| `read STATE [--step ID]` | Write an accepted output verbatim. Without an ID the entire chain must be complete. |
+| `read STATE [--step ID]` | Write an accepted output verbatim. Without an ID the entire chain must be complete. A result that cannot be written whole is an error, whether or not its last line ends with a newline. |
 
 Use `-` for input or output read from stdin. Feed only complete, verified results to finish. A producer that fails after writing part of a result can leave valid-looking text. Stage its output and check its exit status first.
 

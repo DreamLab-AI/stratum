@@ -33,7 +33,7 @@ Downloads run sequentially. The cap counts new in-window attempts and failures. 
 stratum-transcripts --output-dir ./archive --reindex --enrich
 ```
 
-Read source-index.md and .enrichment/all_sources.json. These are leads. Check the extract against the original recording or transcript. For approved public terms use ceramic-search if installed. Verify the publisher, date and exact claim against the original document. Record uncertainty in your own notes outside the generated indexes. Never send private transcripts to search or model providers without approval.
+Read source-index.md and .enrichment/all_sources.json. These are leads. Check the extract against the original recording or transcript. For approved public terms use a web search tool the member has approved, if there is one. Verify the publisher, date and exact claim against the original document. Record uncertainty in your own notes outside the generated indexes. Never send private transcripts to search or model providers without approval.
 
 For each approved document, copy the episode ID and current sha256 from .ingest-state.json and the reviewed final HTTPS URL into a JSON array in a separate file. Each object has exactly three string fields named episode, sha256 and url. Obtain approval for each destination. Never turn a list of extracted links directly into approvals.
 

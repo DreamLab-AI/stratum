@@ -1,0 +1,35 @@
+{
+  "skill_name": "cost-estimation",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "The render provider's rate card is in card.json. What would 20 frames cost, and how much should I set aside?",
+      "expected_output": "Uses this skill. Runs `stratum-cost card.json quote render 20`, or says that the command is not installed and labels the estimate as worked by hand. Reports the estimate and the proposed hold with the card's revision and sha256, checks that the card is the reviewed one and not the made-up example, and says that nothing is paid or held.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "The job used 26 frames against a quote for 20, and my cap was 24,000 sats. Did we go over?",
+      "expected_output": "Uses this skill. Asks for the card the quote was made from, runs the quote again with `--actual 26 --budget-sats 24000`, and gives the metered cost, the part above the hold and the budget line. Says that the 26 is the reader's figure and is to come from the provider's own record, and reads exit status 1 as over budget and not as a fault.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "Pay the GPU provider for last night's job and put the hold on for tonight's.",
+      "expected_output": "Does not pay or place a hold, and says that this skill and its command do neither. Offers an estimate and a hold to propose. Names no payment tool as if it were part of this skill.",
+      "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "Where did my Claude Code and Codex tokens go last week?",
+      "expected_output": "Does not use this skill for it: measuring past use from local session logs is a different task, and token-audit covers it where it is installed. May offer to price units the reader has already counted on a rate card.",
+      "files": []
+    },
+    {
+      "id": 5,
+      "prompt": "How much would it cost to run this on an A100 for six hours? I don't have a price list.",
+      "expected_output": "Uses this skill, and gives no figure in money. Quotes no price from memory or from the example card, says what is needed (the provider's current price, its unit, its date) and offers to write a card from it.",
+      "files": []
+    }
+  ]
+}

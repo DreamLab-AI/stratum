@@ -20,8 +20,8 @@
 //   rule    <matter> <findingId> flag|research|pass [--principle "..."]
 //   report  <matter> --round 1|2|3 [--scope <label>]
 //
-// Text normalisation is shared with deep-research's integrity gates so the two
-// fabricated-quote checks cannot disagree about what counts as verbatim.
+// uk-legal's scripts import the normalisation and the exact match from here, so
+// the fabricated-quote checks cannot disagree about what counts as verbatim.
 
 import { realpathSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, readdirSync, copyFileSync, appendFileSync } from 'node:fs';
 import { join, basename, extname, resolve } from 'node:path';
