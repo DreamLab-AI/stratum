@@ -24,7 +24,7 @@ Small programs that a skill drives inside a workspace. They are first-party add-
 | [tuning](tuning/README.md) | `stratum-tune` | `skill-tuning` (module `engineering`) | Rust on Linux, source only; `python3` for its tests |
 | [diagrams](diagrams/README.md) | `stratum-mermaid`, `stratum-diagram-index` | `mermaid-diagrams`, `diagrams-as-code`, `sealmap-review` (module `diagrams`) | Node 18 or newer |
 | [aec](aec/README.md) | `stratum-aec` | `architecture-studio` (module `aec`) | Rust, source only |
-| [statcraft](statcraft/README.md) | `statcraft-run` | `statcraft` (module `statistics`) | Rust and Make, source only; fetches one pinned, checksummed archive of the StatCraft engine and its locked crates at build time; not built by CI |
+| [statcraft](statcraft/README.md) | `statcraft-run` | `statcraft` (module `statistics`) | Rust and Make, source only; fetches one pinned, checksummed archive of the StatCraft engine and its locked crates at build time, and changes one line of the engine's manifest; not built by CI |
 | [visualize](visualize/README.md) | `stratum-visualize`, and a script that stages Visualize 5.0.0 | `visualize` (module `visualize`) | Rust launcher over a Node tool staged from one pinned, checksummed archive and its locked npm packages; Node 24 or newer in the image; CI tests the launcher, not the tool. The launcher itself reads a GLB into geometry for a lesson, with no tree and no Node |
 | [toprank](toprank/README.md) | `stratum-toprank`, `stratum-page-evidence` | `toprank`, `answer-engine-review` (module `seo`) | Rust on Linux, source only |
 | [companion](companion/README.md) | `stratum-companion` | `codex-companion` (module `engineering`) | Rust on Linux, source only; the `codex` CLI for the direct route |

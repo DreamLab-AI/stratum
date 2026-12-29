@@ -13,11 +13,19 @@
 //! The script is `-` to read it from stdin. Exit status is non-zero on any load, parse or
 //! execution error, or when the output cannot be written, with the error printed to stderr.
 //! Data and script files must be regular files: a named pipe is refused, not waited for.
+//! A workbook column of numbers that was read as dates gives a warning on stderr.
 
 use serde_json::{json, Value};
 use statcraft_core::DataSet;
-use statcraft_io::{load_csv_from_path, load_excel_from_path, load_spss_from_path, CsvOptions};
-use statcraft_syntax::{generate_full_syntax_reference, CommandBus, SyntaxDispatcher};
+use statcraft_io::{
+    load_csv_from_path, load_excel_from_path, load_spss_from_path, CsvOptions, RawDataType,
+    RawTable, RawValue,
+};
+use statcraft_syntax::commands::{ImportExcelCommand, MergeCasesCommand, MergeVarsCommand};
+use statcraft_syntax::{
+    generate_full_syntax_reference, CommandBus, CommandError, EngineCommand, SyntaxDispatcher,
+};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -41,6 +49,120 @@ fn open(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// The syntax that makes a number of a column in a new variable, and the name of that variable.
+/// `taken` holds the names in use, in lower case, and gains the new ones: the lines for several
+/// columns are run one after another.
+fn to_number(name: &str, index: usize, taken: &mut HashSet<String>) -> (String, String) {
+    let mut free = |name: String| {
+        let mut free = name.clone();
+        let mut count = 2;
+        while !taken.insert(free.to_ascii_lowercase()) {
+            free = format!("{name}{count}");
+            count += 1;
+        }
+        free
+    };
+    // An expression reads names in ASCII only, and takes these for operators.
+    let operators = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge"];
+    let ascii = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if name.chars().all(ascii) && !operators.contains(&name.to_ascii_lowercase().as_str()) {
+        let new = free(format!("{name}_n"));
+        return (format!("COMPUTE {new}={name}."), new);
+    }
+    let ascii_name = name.replace(|c| !ascii(c), "_");
+    let plain = free(format!("v{}_{ascii_name}", index + 1));
+    let new = free(format!("{plain}_n"));
+    let rename = json!({ "col_index": index, "new_name": plain });
+    (
+        format!("RUN COMMAND \"var.rename\" {rename}. COMPUTE {new}={plain}."),
+        new,
+    )
+}
+
+/// Warn of each column of numbers that was read as dates. A cell with a date format reaches
+/// the engine as the text of its number, and any other text that is a number is read as one, so
+/// a text column that holds only numbers comes from nothing else.
+fn warn_of_dates(table: &RawTable, path: &Path, before_merge: bool) {
+    let names = table.columns.iter().map(|c| c.name.to_ascii_lowercase());
+    let mut taken: HashSet<String> = names.collect();
+    for (index, column) in table.columns.iter().enumerate() {
+        let texts = column.values.iter().filter_map(|value| match value {
+            RawValue::Text(text) => Some(text),
+            _ => None,
+        });
+        let mut texts = texts.peekable();
+        if column.data_type != RawDataType::Text
+            || texts.peek().is_none()
+            || !texts.all(|text| text.parse::<f64>().is_ok())
+        {
+            continue;
+        }
+        let (syntax, new) = to_number(&column.name, index, &mut taken);
+        let remedy = if before_merge {
+            format!("run this on that file in one script with the lines for its other columns, merge the file that it saves, and use {new}: {syntax} SAVE OUTFILE='NAME.stc'.")
+        } else {
+            format!("run this directly after the file is opened, and use {new}: {syntax}")
+        };
+        // `eprintln!` panics when it cannot write.
+        let _ = writeln!(
+            std::io::stderr(),
+            "statcraft-run: warning: {path:?}: column {} was read as dates and is a text: its number format is a date or a time, or has an unquoted unit, as in 0 kg. A text does not sort, match or filter as a number. For the numbers (of a date, its serial number), {remedy}",
+            column.name
+        );
+    }
+}
+
+/// An engine command that opens a workbook by itself, with the same warning.
+struct Warned(Box<dyn EngineCommand>);
+
+impl EngineCommand for Warned {
+    fn id(&self) -> &'static str {
+        self.0.id()
+    }
+    fn menu_path(&self) -> &'static str {
+        self.0.menu_path()
+    }
+    fn default_shortcut(&self) -> &'static str {
+        self.0.default_shortcut()
+    }
+    fn specs(&self) -> Value {
+        self.0.specs()
+    }
+    fn enabled(&self, dataset: Option<&DataSet>) -> bool {
+        self.0.enabled(dataset)
+    }
+    fn execute(&self, dataset: &mut Option<DataSet>, params: Value) -> Result<Value, CommandError> {
+        let file = params.get("file_path").and_then(Value::as_str);
+        let path = file.map(Path::new).unwrap_or(Path::new("")).to_owned();
+        let import = self.id() == "data.import_excel";
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // A merge does not show the table that it adds, so its workbook is read here as well,
+        // as the engine reads it. If that fails, the engine's own reading gives the error.
+        if !import
+            && matches!(extension.to_lowercase().as_str(), "xlsx" | "xls")
+            && open(&path).is_ok()
+        {
+            if let Ok(table) = load_excel_from_path(&path, None) {
+                warn_of_dates(&table, &path, true);
+            }
+        }
+        let result = self.0.execute(dataset, params)?;
+        if let (true, Some(data)) = (import, dataset) {
+            warn_of_dates(&data.table, &path, false);
+        }
+        Ok(result)
+    }
+    fn undo(&self, dataset: &mut Option<DataSet>) -> Result<(), CommandError> {
+        self.0.undo(dataset)
+    }
+    fn syntax_names(&self) -> &'static [&'static str] {
+        self.0.syntax_names()
+    }
+    fn category(&self) -> &'static str {
+        self.0.category()
+    }
+}
+
 fn load(path: &Path, sheet: Option<&str>) -> Result<DataSet, String> {
     // The engine opens the data by name itself, so this look is all that can be done here.
     open(path).map_err(|e| format!("load {}: {e}", path.display()))?;
@@ -58,6 +180,7 @@ fn load(path: &Path, sheet: Option<&str>) -> Result<DataSet, String> {
         "xlsx" | "xls" | "xlsm" | "ods" => {
             let table = load_excel_from_path(path, sheet)
                 .map_err(|e| format!("load {}: {e}", path.display()))?;
+            warn_of_dates(&table, path, false);
             DataSet::from_raw_table(table).map_err(|e| format!("dataset: {e}"))
         }
         "csv" | "tsv" => {
@@ -114,6 +237,10 @@ fn run(args: &[String]) -> Result<Value, String> {
     let summary = json!({"cases":data_set.row_count(),"variables":data_set.col_count()});
     let mut dataset = Some(data_set);
     let mut bus = CommandBus::with_defaults();
+    // Every engine command that opens a workbook; each takes the place of the one with its id.
+    bus.register(Box::new(Warned(Box::new(ImportExcelCommand))));
+    bus.register(Box::new(Warned(Box::new(MergeCasesCommand::default()))));
+    bus.register(Box::new(Warned(Box::new(MergeVarsCommand::default()))));
     let executed =
         SyntaxDispatcher::execute_batch(&sps, &mut dataset, &mut bus).map_err(|e| e.to_string())?;
     if executed.is_empty() {
