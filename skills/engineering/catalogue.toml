@@ -2,7 +2,8 @@
 #
 # Engineering workflows that need only a checkout and public toolchains:
 # documentation checks, skill authoring, structural code search, planning from
-# requirements, Rust, WebAssembly, Jujutsu and a complexity review.
+# requirements, Rust, Leptos web applications, WebAssembly, Jujutsu and a
+# complexity review.
 #
 # Select it when building a store:
 #
@@ -61,6 +62,15 @@ name = "lazy-fetch"
 action = "keep"
 class = "toolchain"
 commands = ["git", "stratum-chain"]
+
+# `leptos`: `curl`, `wasm-opt`, `sass` and a browser are not declared. The
+# starter builds without them; `curl` is used only by the skill's check of
+# the served page, and the README says which steps need each.
+[[skill]]
+name = "leptos"
+action = "keep"
+class = "toolchain"
+commands = ["rustc", "cargo", "cargo-leptos", "wasm-bindgen"]
 
 [[skill]]
 name = "skill-tuning"

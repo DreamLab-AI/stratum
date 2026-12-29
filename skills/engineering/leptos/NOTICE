@@ -1,0 +1,115 @@
+leptos
+======
+
+This skill was prepared for Stratum and is published under this
+repository's licence, AGPL-3.0-only, except the starter project in
+`templates/axum-ssr`, which is under the Unlicense (below).
+
+Leptos is a separate project, https://github.com/leptos-rs/leptos, under the
+MIT licence. None of its source is carried here. The skill describes its
+public interface, and the names of its types, macros, features and settings
+appear because a guide to a framework must use them. Its maintainers are not
+affiliated with this project and have not reviewed this skill.
+
+The starter project
+-------------------
+
+`templates/axum-ssr` is adapted from the Leptos project's Axum starter
+template:
+
+    https://github.com/leptos-rs/start-axum
+    commit 6de10e4e89c80fea5121a95ed163a2b7da1b51dd (6 March 2026)
+    The Unlicense
+
+`templates/axum-ssr/LICENSE` is that commit's `LICENSE`, byte for byte
+(SHA-256 6b0382b16279f26ff69014300541967a356a666eb0b91b422f6862f6b7dad17e).
+The adapted files stay under it, so that the starter can be copied into a
+project under any licence.
+
+Differences from that commit:
+
+- `Cargo.toml`: the template placeholders are replaced by a fixed package
+  name; an empty `[workspace]` table, `publish = false`, a description and
+  `license = "Unlicense"` are added; `wasm-bindgen` is pinned to `=0.2.129`
+  where upstream asks for `0.2.106` or later; the other requirements are
+  written `0.8` where upstream writes `0.8.0`, and the dependencies are
+  regrouped into shared, server-only and browser-only; `default = []` is
+  written out; `opt-level` is quoted with double quotes;
+  the settings `style-file`, `assets-dir`, `end2end-cmd`, `end2end-dir`,
+  `browserquery` and `env` are removed, with the files they named; the
+  explanatory comments are shortened.
+- `src/app.rs`: `shell` is upstream's. `App` no longer links a stylesheet,
+  has another `<Title>` text ("Leptos starter") and uses `path!("/")` for
+  its route; its fallback is a heading. The home
+  page is rewritten and gains a server function, `shout`, called through
+  `<ActionForm>`.
+- `src/lib.rs`, `src/main.rs`: upstream's, with the package name fixed, the
+  imports narrowed, `println!` in place of the logging macro, the empty
+  `pub fn main` of the browser build made `fn main`, and comments
+  rewritten.
+- Not carried: `README.md`, `cargo-generate.toml`, `rust-toolchain.toml`,
+  `.gitignore`, `public/`, `style/` and `end2end/`.
+- Added: `Cargo.lock`.
+
+The references and the examples
+-------------------------------
+
+`SKILL.md`, `references/` and `examples/` were written for Stratum. The
+earlier text they replace was written for a private workspace by a coding
+assistant, as a summary of the Leptos documentation; it named no source for
+its code. Its examples were not kept: each example here was written again
+and compiled, and `examples/` is the crate they are compiled in. None is
+copied from the Leptos book or from the documentation examples of the
+Leptos crates. A first version of the request example followed the
+documentation example of `leptos_axum::extract`; it was replaced by one
+that reads a header. Where the interface leaves one shape (the
+implementation of `FromServerFnError`, the three changes that turn on
+islands, a parent route with an index child and a parameter child, and
+the browser test's steps of mounting, clicking, waiting a tick and reading
+the DOM, as the book's testing chapter has them) the examples have that
+shape, with names and content of their own.
+
+`examples/Cargo.toml` declares the crate's licence, AGPL-3.0-only.
+
+The references follow the Leptos book in what they cover:
+
+    https://github.com/leptos-rs/book
+    commit 8cd78c1494ffb79cdeefb28afe2aab2030295ed6 (read 28 December 2026)
+    MIT License, Copyright (c) 2023 Leptos
+
+One sentence of the book is quoted, marked as a quotation, in
+`references/fullstack.md`; one panic message that the book quotes is
+repeated there and in `references/pitfalls.md`; and the three size figures
+of its islands guide are reported as that guide's. No other passage of the
+book is reproduced, and no example is copied from it. One sentence of issue
+4707 of `leptos-rs/leptos` is quoted in `SKILL.md`, attributed and dated.
+
+The settings of cargo-leptos were read from its README
+(https://github.com/leptos-rs/cargo-leptos, commit
+0ef73a7e4bdd8b62fc93c0111c9c36fc770ca69b); their names are used and none of
+its text.
+
+What was left out of the earlier text
+-------------------------------------
+
+- A comparison of Rust web frameworks and a guide to component, styling,
+  icon, animation and chart libraries with a verdict on each. The verdicts
+  had no source that could be checked, and two of the crates offered for a
+  Leptos 0.8 project (`leptos_image`, `leptos_hotkeys`) require Leptos 0.6
+  in their most recent version. `references/libraries.md` gives a method
+  and dated registry figures in their place.
+- A deployment section (a container build and a table of hosting targets),
+  session and authentication code for third-party crates, and formatter and
+  editor configuration files: none could be built or run when this was
+  prepared.
+- Passages that sent the reader to skills, a browser service and a memory
+  service that are not published here.
+
+Not checked
+-----------
+
+Hydration has not been exercised in a browser, by the author or by the
+skill's second reader, whose browser could not reach the workspace's
+loopback address. What is established is that both halves of the starter
+and of the examples compile, and that the starter's server half answers
+over HTTP. `references/tooling.md` lists everything else that was not run.
