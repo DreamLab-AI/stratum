@@ -138,7 +138,7 @@ A second publisher offering add-ons here; add-on CI passing ten minutes on an un
 
 ## Progress and practice at 26 December 2026
 
-**Where the work stands.** Phases 1 and 2 are under way. One command, `stratum-usage` 0.2.0, is on crates.io. No node release contains anything published under D36, nothing has been deployed or run on a host, and no deployment has switched a family (phase 5).
+**Where the work stands.** Phases 1 and 2 are under way. One command, `stratum-usage`, is on crates.io: 0.2.0 since 24 December 2026 and 0.2.1 since 29 December 2026. No node release contains anything published under D36, nothing has been deployed or run on a host, and no deployment has switched a family (phase 5).
 
 | Kind | Here now |
 |---|---|
