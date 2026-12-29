@@ -214,8 +214,9 @@ enum Cmd {
     ///
     /// Each iterN/ directory is read from score.json, or from review.json when
     /// score.json is absent (both carry the score schema); directories with
-    /// neither are skipped. A file without numeric axis_scores.AXIS.score is
-    /// an input error.
+    /// neither are skipped. A missing directory, a directory with no score file
+    /// and a file without numeric axis_scores.AXIS.score are input errors, and
+    /// so is a report that cannot be written: each exits 3, never 1.
     ScoreTrajectory {
         /// Directory holding iterN/ subdirectories.
         #[arg(long)]
@@ -771,13 +772,12 @@ fn run(cmd: Cmd) -> Outcome {
             regression_threshold,
             report_path,
         } => {
-            let entries = scoring::load_scores(&scores_dir).map_err(|e| {
-                let missing = !scores_dir.is_dir();
-                (if missing { 1 } else { 3 }, e)
-            })?;
+            // 1 says "regression or plateau", so nothing that kept the scores
+            // from being read or the report from being written may end with it.
+            let entries = scoring::load_scores(&scores_dir).map_err(fail(3))?;
             let none = || {
                 (
-                    1,
+                    3,
                     "No iterN/score.json (or review.json) files found in scores-dir.".to_string(),
                 )
             };
@@ -786,7 +786,7 @@ fn run(cmd: Cmd) -> Outcome {
                 .ok_or_else(none)?;
             out!("{}", o.text).map_err(lost(3))?;
             if let Some(rp) = report_path {
-                write_json(&rp, &o.report).map_err(fail(1))?;
+                write_json(&rp, &o.report).map_err(fail(3))?;
                 outln!("Report written to: {}", rp.display()).map_err(lost(3))?;
             }
             Ok(o.exit)

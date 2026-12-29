@@ -20,6 +20,11 @@ unpublished results. Allow one writer per review log. Commands neither
 compile TeX nor submit a manuscript. Tests use synthetic files on Linux.
 No live submission, independent scientific review or host deployment was tested. When the reader of standard output has gone away (`stratum-papers ... | head`), a command ends quietly with status 141. Any other failure to print is an error with a message.
 
+`score-trajectory` exits with 1 for a regression or a plateau and with 3 when it
+cannot judge or cannot write its report: no such directory, no score file in it, a file without the
+six numeric scores, or a report that cannot be written. It makes up no score.
+Before version 0.1.2 the first two and the last ended with 1.
+
 ## Source and licences
 
 The Rust modules and CLI tests adapt DreamLab AI's Agentbox skill tools.
