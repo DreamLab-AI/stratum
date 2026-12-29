@@ -8,6 +8,9 @@
 # Anatomy kit it carries (MIT, pinned; see its NOTICE) and needs Node only.
 # A fifth, `fossflow`, writes isometric diagram files for the FossFLOW
 # editor and checks them with the command published in commands/isometric.
+# A sixth, `diagram-design`, lays out one static HTML and SVG figure by hand.
+# It is an edited copy of a third party's skill (MIT, pinned; see its
+# NOTICE) and needs no command.
 #
 # Select it when building a store:
 #
@@ -46,3 +49,8 @@ name = "fossflow"
 action = "keep"
 class = "toolchain"
 commands = ["stratum-isometric"]
+
+[[skill]]
+name = "diagram-design"
+action = "keep"
+class = "prompt"

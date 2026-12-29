@@ -1,0 +1,184 @@
+diagram-design
+==============
+
+This skill is an edited copy of part of an open-source skill of the same
+name, by Cathryn Lavery and contributors. The whole directory is under the
+MIT License, the text in LICENSE, with this repository's edits offered
+under the same licence. The icon paths in references/icons.md are from
+Tabler Icons, MIT, the text in LICENSE-tabler.
+
+The name is the source project's. It is kept so that a reader can find the
+project, and because most of what is here is that project's work. Neither
+its author nor its contributors are affiliated with this repository, and
+none of them has reviewed this copy.
+
+Where it comes from
+-------------------
+
+    https://github.com/cathrynlavery/diagram-design
+    commit 5f1b6ddc66036554dd68701798bd12aa5e3ef3f9
+    (18 August 2026 (committer date, UTC−7), on the main branch),
+    directory skills/diagram-design
+
+LICENSE is that commit's file, byte for byte. It reads "MIT License" and
+"Copyright (c) 2025 Cathryn Lavery", and was added in commit
+d7ef5e9ec04ea092926ce748dd95c096f14ed818 of 23 April 2026.
+
+The pin is the commit that the earlier copy of this skill was nearest to,
+found by comparing it with every commit of the main branch from 15 July to
+15 September 2026. It is not the source's latest. On 29 December 2026 the
+head of the main branch was 917cb1c9ad547d7a30fa8be2cfbc2e94ec5c49cb
+(28 December 2026; its manifests say 2.6.292, and the one tag in the
+repository, v2.6.286, is an earlier commit of 26 December), and 163 later
+commits that are not merges touch the guide, the references, the assets or
+the licence:
+
+    git log --no-merges --oneline 5f1b6ddc..917cb1c9 -- \
+      skills/diagram-design/SKILL.md skills/diagram-design/references \
+      skills/diagram-design/assets LICENSE
+
+Some are corrections, among them a darker accent for contrast (14f95e2,
+9 October 2026), and the source has more diagram types now. Apart from its
+later colour values, that range has not been read here. The light soft grey
+used here, #5a6580, is taken from there: it is the value the source has
+used since 9 October 2026; no other colour changed here matches the source's later one. A reader who
+wants the whole and current skill should go to the source.
+
+What is carried
+---------------
+
+From the pinned commit, 51 files:
+
+  - assets/: template.html, template-dark.html, and one light example for
+    each of 21 types, with a second (slopegraph) for the line type: 24
+    files, every one edited as below.
+  - references/: output-spec, semantic-patterns, style-guide,
+    primitive-annotation, primitive-sketchy (unchanged) and the 21 type
+    references: 26 files.
+  - LICENSE.
+
+Written for this repository, on the source's plan and in places in its
+words: SKILL.md (about 14 KB for the source's 38 KB, with the sections the
+references cite kept under their numbers), references/onboarding.md and
+references/export.md. references/importing.md replaces the source's
+import-drawio.md and import-mermaid.md. references/icons.md replaces
+primitive-icons.md. This file is new.
+
+What was changed in the carried files
+-------------------------------------
+
+In all of them, where it applies:
+
+  - The Google Fonts stylesheet link is gone from every HTML file, and the
+    families it loaded (Geist, Geist Mono, Instrument Serif) are replaced
+    by system-ui, Georgia and ui-monospace with their generic families.
+    The prose says sans, mono and serif.
+  - Colours that failed the contrast thresholds are replaced:
+      accent, light    #eb6c36 -> #b03e1b, and the rgba() forms of it
+      accent, dark     #f08a59 -> #f29667, and the rgba() forms of it
+      soft, light      #7a8399 -> #5a6580, and the rgba() forms of it
+      soft, dark       #8e98ac -> #a5afc1, and the rgba() forms of it
+      link, dark       #6a95d8 -> #8bb0e6, and the rgba() forms of it
+      series-3, light  #b8915a -> #a37c45, and the rgba() forms of it
+    The prose says "accent" for "coral" and "burnt orange" for the
+    source's name of that colour.
+  - Trailing spaces and carriage returns are removed.
+
+In the HTML files:
+
+  - Text drawn in ink at 0.25 to 0.59 opacity, or in the accent at 0.5 or
+    more, is drawn in a full-strength colour.
+  - Lines that carry structure are drawn at 3:1 or more: the rings of the
+    nested example, the cell borders of the treemap, the layer edges of the
+    pyramid, the trend line of the scatter plot (all ink at 0.58 to 0.70)
+    and the axis cross of the quadrant (ink). The references say the same.
+  - Drawing faults are corrected: the heights of seven bars and their labels
+    follow their values; two zones of the Gantt chart enclose their bars;
+    one label of the architecture example is moved off its line; four label
+    masks in the sequence, state and swimlane examples are wider; one text
+    of the org chart is moved clear of its neighbour; the quadrant's axes
+    have arrow tips with one word at each.
+  - .frame scrolls sideways on a narrow window (overflow-x: auto).
+  - Runs of hyphens in comments are removed, so that the SVG is
+    well-formed XML.
+  - The small line above the title no longer names the source project.
+  - Names of products and companies, and personal names given to agents,
+    are replaced by plain descriptions in the architecture, sequence,
+    swimlane, layers, timeline, quadrant, radar, org chart and tree
+    examples. The four products scored in the radar are now "Store A" to
+    "Store D". The nested and flowchart examples still name CLAUDE.md, a
+    file name of Claude Code, as their subject.
+  - The ER example's tag text is ink. The pyramid example's caption says
+    that width shows order only. Comments about the source's check scripts
+    are removed from the treemap and slopegraph examples.
+
+In the references:
+
+  - style-guide: the notes on brand palette, the "terminal" skin and the
+    font link are removed; a contrast table is added; the inversion rule
+    names the colours in use; the 4px grid exempts type sizes, baselines
+    and plotted data; "Customizing" says to work on a copy in the project.
+  - output-spec: the title and opening cover any diagram; the Japanese
+    names of the detail levels are removed; font advice for Chinese,
+    Japanese and Korean names no web font.
+  - semantic-patterns: patterns that were laid out with a type not carried
+    here are pointed to Architecture, Swimlane, Flowchart or a table;
+    advice on animation is removed.
+  - type-bar, type-line, type-treemap: contrast figures are recomputed;
+    mentions of the source's check scripts are removed; in type-line the
+    section on declaring values for a script is replaced by an SVG
+    pattern; the treemap pattern's fill is 0.16 and was 0.18.
+  - type-quadrant: the "consultant" variant is removed.
+  - type-loop, type-radar, type-nested, type-org-chart and
+    type-architecture: a mention of a type not carried, of a product or of
+    a chat service is removed or replaced, and one label is full strength.
+  - Where an example and its reference disagreed, type-quadrant (the "do
+    first" corner), type-radar (two-word labels) and type-line (the legend
+    key) now describe the example.
+  - output-spec: the default detail level allows 9 nodes and 12 connectors,
+    as the guide does; the source's allows 12 and 16.
+  - Lists of examples name only the files carried.
+
+What was left out
+-----------------
+
+  - Seven types for data platforms: high-level, process, medallion, data
+    flow, DP integration, DP security matrix and IT current state, with
+    their examples. Their default content is named products and their
+    marks.
+  - The dark and full-page variants of every example, the galleries
+    index.html and icons.html, and the full-page template.
+  - The animated examples and their template, which run script, and
+    animation.md.
+  - The terminal skin and its template, profiles.md, the import examples,
+    the consultant quadrant and the OAuth sequence.
+  - Every company and product mark, whatever the licence of its file.
+  - The source's Python scripts and everything outside its skill
+    directory.
+
+Icons
+-----
+
+    https://github.com/tabler/tabler-icons
+    tag v3.63.0, commit 494c26da296605baa5758c1d825faef6f49392ab
+    (28 December 2026)
+
+LICENSE-tabler is that tag's LICENSE, byte for byte. The path data of 49
+icons in references/icons.md is copied from that tag's icons/outline
+directory by a script, without the empty bounding path each file begins
+with. The choice of icons and most of the descriptions are the source
+skill's. Six icons it took from the same set are left out: the marks of
+Docker, Terraform, AWS, Azure and GitHub, and one for Excel.
+
+Facts and figures
+-----------------
+
+The numbers in the examples are made up, by the source, with one
+exception: the treemap's populations. They were compared on 29 December
+2026 with Our World in Data's series for 2023
+(https://ourworldindata.org/grapher/population) and agree as rounded.
+
+The contrast ratios were computed with this repository's stratum-uiux
+0.4.0 on 29 December 2026. The other checks made, and those not made, are
+in the module's README. No file of this skill has been seen in a browser
+by anyone here.
