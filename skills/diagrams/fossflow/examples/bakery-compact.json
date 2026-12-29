@@ -1,0 +1,18 @@
+{
+  "t": "Bakery orders",
+  "i": [
+    ["Customer", "user", "Orders at the counter or by phone"],
+    ["Till", "cardterminal", "Takes the order and the payment"],
+    ["Order service", "server", "Keeps the queue of open orders"],
+    ["Order store", "storage", "Every order of the last two years"],
+    ["Ticket printer", "printer", "Prints a ticket in the kitchen"],
+    ["Delivery van", "truck", "Collects boxed orders at six"]
+  ],
+  "v": [
+    [
+      [[0, -3, 0], [1, 0, 0], [2, 3, 0], [3, 6, 0], [4, 3, 3], [5, 6, 3]],
+      [[0, 1], [1, 2], [2, 3], [2, 4], [4, 5]]
+    ]
+  ],
+  "_": { "f": "compact", "v": "1.0" }
+}

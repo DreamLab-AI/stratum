@@ -1,0 +1,104 @@
+stratum-isometric 0.1.0
+First-party Stratum command, AGPL-3.0-only, written for this repository
+on 29 December 2026. Source-only: its tests read the two examples of the
+skill skills/diagrams/fossflow, so it is checked in the Stratum tree and
+is not packed as a standalone archive.
+
+What it restates
+----------------
+
+The rules it checks are those of the FossFLOW library, read in the
+source of
+
+    https://github.com/Abrar74774/FossFLOW
+    commit fe54c3baa3627b6b921d8787d8a819acf19e58cd (3 December 2026)
+    packages/fossflow-lib/src/schemas/        the schema and the
+                                              reference checks
+    packages/fossflow-lib/src/utils/exportOptions.ts
+                                              the compact form
+    packages/fossflow-lib/src/components/MainMenu/MainMenu.tsx
+                                              how an opened file is told
+                                              apart and loaded
+    packages/fossflow-lib/src/hooks/useInitialDataManager.ts
+                                              where a model is validated
+    packages/fossflow-lib/src/config.ts       defaults
+
+The LICENSE file at the root of that repository reads "MIT License" and
+"Copyright (c) 2023 Mark Mankarious"; packages/fossflow-lib/LICENSE reads
+"MIT License" and "Copyright (c) 2025 Mark Mankarious"; and
+packages/fossflow-lib/package.json has "license": "MIT".
+
+No file and no line of that library is in this command. It was written
+in Rust from the meaning of those definitions: which keys there are,
+their types, their limits and which value must name which. The names of
+keys and of the fixed words (SOLID, DOTTED, DASHED and the others) are
+the format's and cannot be otherwise. Fourteen identifiers are taken
+from the library so that a report here can be set beside one of its own:
+the eight names of its reference issues (INVALID_ANCHOR_REF,
+INVALID_ANCHOR_TO_VIEW_ITEM_REF, INVALID_ANCHOR_TO_ANCHOR_REF,
+INVALID_CONNECTOR_COLOR_REF, CONNECTOR_TOO_FEW_ANCHORS,
+INVALID_RECTANGLE_COLOR_REF, INVALID_VIEW_ITEM_TO_MODEL_ITEM_REF,
+INVALID_MODEL_TO_ICON_REF) and six issue codes of the schema library it
+uses, zod (invalid_type, too_big, too_small, invalid_enum_value,
+invalid_union, invalid_string). The sentences of the messages are this
+command's own.
+
+The icon ids
+------------
+
+`stratum-isometric icons` prints 37 ids, and the compact check knows
+them. They are the names, without the extension, of the 37 SVG files in
+collections/isoflow/icons of
+
+    https://github.com/markmanx/isopacks
+    commit ab717516031a384d478f456e2a95fd276aa56353 (9 October 2023)
+    published to npm as @isoflow/isopacks 0.0.10, whose "license" field
+    is "Varies"
+
+That collection's LICENSE file begins "Copyright 2023 Mark Mankarious"
+and continues with the permission, condition and disclaimer paragraphs
+of the MIT licence; it has no title line. The file reads, whole
+(collections/isoflow/LICENSE at that commit, its long lines and its
+quotation marks as they are there):
+
+    Copyright 2023 Mark Mankarious
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The names are carried under those terms; no picture is. The same package holds four more collections, named aws,
+azure, gcp and kubernetes, whose LICENSE files each point to another
+publisher's page. No id and no picture of those is carried: the command
+knows only that their ids begin aws, azure, gcp or k8s.
+
+What was not used
+-----------------
+
+The project this command was written for had two JavaScript programs for
+the same slot, a generator and a validator, with no author, licence or
+source named in them. They were not read while this command was written,
+they were not translated, and nothing of them is here. They were compared
+with this command afterwards, as sequences of words, to confirm that:
+the figures are in the skill's NOTICE.
+
+Trade names
+-----------
+
+FossFLOW and Isoflow are the names of other people's projects, used here
+to say whose file format this is. Neither project is affiliated with
+Stratum, and neither has reviewed this command.
+
+Validation when published here, on Linux x86-64
+-----------------------------------------------
+
+The tests (cargo test --locked), cargo clippy with -D warnings, cargo
+fmt --check and cargo doc --no-deps. The comparison with the library that README.md describes,
+made on 29 December 2026 under Node 22.23.3 and repeated once in a new
+directory; the tests keep its result and do not repeat it.
+tests/upstream/corpus.test.ts is the test file that made the kept
+tables. It is first-party, runs only inside a checkout of the library
+and is not built or run by anything here. Not checked: a file drawn by the editor, a
+browser, a workspace image, any platform but Linux x86-64.

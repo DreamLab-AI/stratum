@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "stratum-isometric"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Check an isometric diagram file, in the full or the compact form that the FossFLOW editor opens, against the rules of that editor's schema, offline"
+repository = "https://github.com/DreamLab-AI/stratum"
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"

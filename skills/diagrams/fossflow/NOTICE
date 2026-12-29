@@ -1,0 +1,250 @@
+fossflow
+========
+
+This skill was written for Stratum on 29 December 2026 and is under this
+repository's licence, AGPL-3.0-only. It adapts no other skill. It
+carries no file of the editor it describes, no icon and no program; the
+command it uses, stratum-isometric, is in commands/isometric of this
+repository with a notice of its own.
+
+Whose format this is
+--------------------
+
+The skill describes a file format that belongs to two open-source
+projects, read in their public source on 29 December 2026:
+
+    FossFLOW, an editor for isometric diagrams
+    https://github.com/Abrar74774/FossFLOW
+    commit fe54c3baa3627b6b921d8787d8a819acf19e58cd (3 December 2026)
+    Its LICENSE file, added in commit
+    d818505fdb282f9c12cbf919285955daadb9ed74 (8 March 2023), reads
+    "MIT License" and "Copyright (c) 2023 Mark Mankarious".
+    packages/fossflow-lib/LICENSE, added in commit
+    addff9afb37dcefc58219e84229fa3abc53c64af (17 September 2025), reads
+    "MIT License" and "Copyright (c) 2025 Mark Mankarious".
+    packages/fossflow-app/LICENSE, added in commit
+    9021f5fecaca4a7e967679b42c772654a05efd2d (13 August 2025), is the
+    text of the Unlicense.
+
+    Isoflow, the library FossFLOW was forked from
+    https://github.com/markmanx/isoflow
+    commit 339ff083721157dccc604861d7b22bae81d08283 (17 September 2025)
+    Its LICENSE file, first added in commit
+    d818505fdb282f9c12cbf919285955daadb9ed74 (8 March 2023), reads at
+    that commit "MIT License" and "Copyright (c) 2025 Mark Mankarious".
+
+Which FossFLOW repository. The README of the repository above says, at
+the commit read, that it "is a fork of stan-smith/FossFLOW", that "the
+original repo" had become "inaccessible", and that its author intends
+it as "a continuation of development". On 29 December 2026 the address
+https://github.com/stan-smith/FossFLOW answered "not found". The
+repository read
+holds the history from Isoflow's first commit of 8 March 2023 onward,
+865 commits at the commit read, and a branch,
+backup/stan-smith-FossFLOW, whose last commit is
+b69fc2ee12b7175f4d3eb6615c7999862f1911f8 (14 May 2026). Of the schema
+files, the compact transform, the menu, the hook that loads a model,
+config.ts and initialData.ts, only the hook differs between that commit
+and the one read. The npm package named fossflow was last published on
+4 July 2025, as version 1.0.5, with "license": "MIT" and a repository
+address under the earlier account. Why the earlier repository cannot be
+reached is not known here, and nothing in this skill depends on it.
+
+What is taken from them: the names of the keys, the fixed words a key
+may hold, the limits, and eight names of issue types, all of which are
+the format; and short quotations, each in quotation marks, from
+source comments, one alert, the README above and the icon package's
+README and licence files. No file, no example and no passage beyond
+those is carried. The format was read in these files of
+packages/fossflow-lib at the commit above:
+
+    src/schemas/model.ts, modelItems.ts, views.ts, connector.ts,
+      rectangle.ts, textBox.ts, icons.ts, colors.ts, common.ts
+                                        the schema
+    src/schemas/validation.ts           the checks between values
+    src/utils/exportOptions.ts          the compact form
+    src/components/MainMenu/MainMenu.tsx,
+      src/hooks/useInitialDataManager.ts
+                                        how a file is opened and validated
+    src/config.ts, src/utils/renderer.ts, src/hooks/useIcon.tsx,
+      src/types/common.ts, src/types/isoflowProps.ts,
+      src/examples/initialData.ts       defaults, the grid, icons
+    packages/fossflow-app/src/App.tsx, EditorPage.tsx, diagramUtils.ts,
+      services/iconPackManager.ts       the application's other ways in
+    packages/fossflow-app/src/paymentFlowExample.json
+                                        a file the icon reference warns
+                                        against copying
+
+The icons
+---------
+
+    @isoflow/isopacks 0.0.10 (npm, published 9 October 2023;
+    "license": "Varies")
+    https://github.com/markmanx/isopacks
+    commit ab717516031a384d478f456e2a95fd276aa56353 (9 October 2023)
+
+The skill carries the 37 ids of that package's collection "isoflow".
+They are the names of its SVG files without the extension. The
+collection's licence file, collections/isoflow/LICENSE, added in commit
+364aa4d06b4552f4e92db9009926147818d32bb3 (2 October 2023), begins
+"Copyright 2023 Mark Mankarious" and continues with the permission,
+condition and disclaimer paragraphs of the MIT licence, without a title
+line. The ids are carried under those terms, and the file reads, whole,
+its long lines and its quotation marks as they are there:
+
+    Copyright 2023 Mark Mankarious
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+No picture of the collection is carried.
+
+The package's four other collections (aws, azure, gcp, kubernetes) are
+icons of Amazon Web Services, Microsoft Azure, Google Cloud and the
+Kubernetes project. Each collection's LICENSE file in that repository
+is one sentence that points to a page of its publisher, and the icon
+reference quotes the four sentences. This skill carries none of those
+ids and none of those pictures, states their counts and how their ids
+begin, and does not state their terms, which were not read.
+
+The one icon in examples/bakery-full.json is a box of three flat
+colours drawn for this example, first-party, as an SVG in a data URL.
+
+Trade names
+-----------
+
+FossFLOW and Isoflow are the names of the projects above. The skill and
+its catalogue slot are named fossflow because the format described is
+that editor's and a reader must be able to find the editor; the name is
+used to say what the files are for and for nothing else. AWS, Azure,
+Google Cloud and Kubernetes are named as the publishers of four icon
+collections. None of these projects or companies is affiliated with
+Stratum, and none has reviewed or endorsed this skill.
+
+Written again
+-------------
+
+The project that first wrote a skill for this slot had a guide, four
+references, two templates and two JavaScript programs, with no notice
+and no source named for any of them. They were compared with the three
+repositories above, as sequences of eight words taken as runs of
+lower-case letters and digits:
+
+- Its examples reference shares 25 of its 418 sequences, and a run of
+  18 words, with LLM-GENERATION-GUIDE.md, a file that was in the
+  FossFLOW repository from commit
+  77b304c98a53cdf753172c48507ef29f4503a00f (17 July 2025) until commit
+  2d5fa74ac6609b5de97d5e85c5434b306a38b0d8 (20 February 2026) removed
+  it: an example of an AWS architecture.
+- Its icon reference shares 35 of its 286 sequences, and a run of 42
+  words, with icon-list-generation-guide.md, added by the same commit
+  and removed by commit 8f307cdf96cdb71d50c81a3311d0c9076c81c9dd
+  (20 February 2026): the 37 ids above in the order of the alphabet.
+  Its counts for the other four collections are those of
+  LLM-GENERATION-GUIDE.md, and three of them are not the package's.
+- Its format reference, its checklist, its two templates and its two
+  programs share no sequence of eight words with any of the three
+  repositories, at the commits above or at the last commit that still
+  held the two guides. The second of the two forms that reference
+  describes puts a position on each item and the connectors at the top
+  level; the library's schema has neither key. The two templates are
+  in that form and have no `views` key, which the schema requires. It
+  is the shape of packages/fossflow-app/src/paymentFlowExample.json,
+  which also writes ids with the prefix isoflow__, as the templates and
+  the programs did.
+
+So part of the earlier text followed files that their own project has
+since removed, part described a form the schema does not hold, and the
+programs had no stated origin. None of it is carried. The guide, the
+four references and the two examples here were written from the source
+files listed above; the two programs were not read while the command
+was written and were not translated.
+
+Three GitHub code searches of 29 December 2026, each limited to 100
+results, used words of the public files only:
+
+    "LLM Generation Guide for Isoflow Compact Format"
+                               7 paths in 6 public repositories
+    transformFromCompactFormat
+                               22 paths in 9 public repositories
+    "Isoflow Icon Reference for LLM Generation"
+                               6 paths in 5 public repositories
+
+A search shows what it returned on a day. The paths were not each
+opened, and none was used as a source.
+
+How this text compares
+----------------------
+
+Each file of this skill and of commands/isometric was compared, as
+runs of words, with the earlier files and with the three repositories
+(FossFLOW at the commit read and at the last commit with the two
+guides, Isoflow, isopacks):
+
+- The list of the 37 ids, in references/icons.md and in
+  commands/isometric/src/check.rs, is shared with the earlier icon
+  reference and with icon-list-generation-guide.md (41 or 42 words). It
+  is a list of file names in alphabetical order.
+- references/icons.md quotes the four one-sentence licence files of the
+  icon package; the longest is 17 words.
+- This notice and the command's reproduce the licence file of the
+  collection "isoflow", whole: 167 words. The same paragraphs stand in
+  the licence files of the two libraries (runs of 165 and 166 words).
+- Apart from those, the longest run any file shares with the earlier
+  files is 7 words, twice: the compact form's marker after the end of a
+  connection ("0 1 f compact v 1 0"), and the keys of a rectangle with
+  two numbers in an example ("from x 1 y 1 to x"). Both are the format.
+- Outside the corpus, and apart from the corpus run quoted below, the
+  longest run shared with a repository is 9 words: the line that clones that repository, in the command's README
+  where it says how to repeat the comparison. Next is 8, in this notice where it names an
+  issue type, INVALID_VIEW_ITEM_TO_MODEL_ITEM_REF, after the word
+  "type"; elsewhere 7, that name alone, or the quoted words "is a fork
+  of stan-smith/FossFLOW" in the module's README and in decision D36.
+- The 166 files of the command's corpus share at most 7 words with the
+  earlier files: a rectangle's keys with two numbers. With the removed
+  guide LLM-GENERATION-GUIDE.md, 47 of them share a run of 9 to 12
+  tokens, all digits and the compact form's marker
+  ("4 0 1 1 2 1 3 f compact v 1 0"): a coordinate, three connections
+  and the marker, which are the format. With the repositories as they
+  are at the commits read, no file of the corpus shares 8.
+- The command's LICENSE file is the text of the GNU Affero General
+  Public License, as elsewhere in this repository; it shares 8 words of
+  its disclaimer with the MIT licence files.
+
+What was run
+------------
+
+On 29 December 2026, on Linux x86-64 with Node 22.23.3:
+
+- The FossFLOW repository at the commit above was installed with
+  `npm ci --ignore-scripts` (the project declares Node 24 or newer; npm
+  warned and installed) and its eight schema test files run with its
+  own Jest configuration: 36 tests passed.
+- A corpus of 166 made-up files and the two examples of this skill were
+  passed through the library's own code for an opened file. The
+  command agrees with the library on 157 of the 166 and is stricter on
+  nine, each listed in commands/isometric; both examples were accepted
+  by the library and by the command.
+- The two Node snippets of references/icons.md were run against the
+  installed icon package, and the counts of ids (37, 320, 448, 217 and
+  40; 1,062, all different) were taken from it.
+- The sample report in references/checking.md was produced by the
+  command from a made-up file.
+
+Not run
+-------
+
+- Nothing was rendered. The node this was prepared on has no browser
+  with a sandbox; the editor was not started and no file was opened in
+  it. Every statement about what the editor shows is read from its
+  source: how the grid falls on the screen, what an item without a
+  picture looks like, how a flat icon is laid on a tile, the alert.
+- The application's other ways of loading a file were read and not
+  tried.
+- No release of FossFLOW other than the commit above, and no release of
+  Isoflow, was tested. The npm package fossflow 1.0.5 was not installed.
+- The terms of the four vendor icon collections were not read.
+- No diagram of a real system has been made with this skill.
