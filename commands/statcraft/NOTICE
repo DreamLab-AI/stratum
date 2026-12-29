@@ -50,4 +50,6 @@ save files.
 Validation when published here, 25 December 2026, Linux 7.3 x86-64,
 from the pinned archive: the workspace's tests (497 passed),
 including the runner's two; a release build; the skill's example. Not built by this
-repository's CI.
+repository's CI. On 29 December 2026 five packages in Cargo.lock (serde
+and its two parts, serde_json, pin-project-lite) moved to compatible
+releases, and the workspace's tests passed again (498).

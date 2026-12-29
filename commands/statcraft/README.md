@@ -2,6 +2,10 @@
 
 Build in a trusted Linux build environment with Rust, Make, curl, tar and sha256sum. This directory carries a runner, a workspace manifest and a dependency lock; it holds no copy of the engine and does not change it. The Makefile verifies the SHA-256 of the upstream source archive before unpacking a fresh build directory. The engine is pinned to [StatCraft 0.4.3](https://github.com/kobaltgit/StatCraft/tree/a3ff3dde865faa6f8a32d51a4bebb9075b33bd49). It requires no desktop application and no running service. StatCraft is the work of its contributors, under MIT or Apache-2.0; see the [notice](NOTICE).
 
+## Damaged or hostile spreadsheets
+
+Open only workbooks you trust, whatever their extension: `.xlsx` and `.xlsm` as well as `.xls`, `.xlsb` and `.ods`. The engine at this release reads them with `calamine` 0.37, in which a crafted file can stop the program or make it ask for unbounded memory (RUSTSEC-2026-0436 and RUSTSEC-2026-0628, corrected in 0.39.0). The engine's own manifest asks for 0.37, so the lock file here cannot correct it; a later engine release can.
+
 ## Build and test
 
 In this directory run the following.
