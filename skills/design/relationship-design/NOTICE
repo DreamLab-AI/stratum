@@ -168,7 +168,8 @@ table, heading, list, score or example of theirs, is here.
   characters or more, and every one of their 1,088 sequences of eight
   words, are in it. That repository first committed the plugin's four
   files on 28 February 2026 and an MIT licence file, at its root, on
-  30 August 2026.
+  30 August 2026. Its root README has had a section headed "License"
+  that reads "MIT" since that commit of 28 February 2026.
 - A GitHub code search on 29 December 2026, `Agentic UX Design
   Relationship-Centric Interfaces filename:SKILL.md`, limited to 100
   results, returned 62 paths in 53 public repositories. The first
@@ -182,7 +183,8 @@ table, heading, list, score or example of theirs, is here.
   with the earliest first commit among the paths that search returned. It is still not carried, for three reasons
   that are facts about the files and not about anyone. The licence
   file was added six months after the files, and the plugin's own
-  manifest states no licence. The
+  manifest states no licence, though the root README has read "MIT"
+  since the day the files were committed. The
   same repository's README describes another of its plugins as based on
   a third party's skill, so the licence file at its root does not by
   itself say what terms each plugin's text came on. And the technical

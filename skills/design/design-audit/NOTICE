@@ -96,7 +96,9 @@ layout of theirs, is here.
   00261c116a1daa02c7ade19d9ad2a6820a75913a, and a third (a rubric) shares
   36 of its 70 longer lines with that plugin's guide. That repository
   added those files on 28 February 2026 and an MIT licence file on
-  30 August 2026. The same headings and sentences are also found in
+  30 August 2026; its root README has read "MIT" under a "License"
+  heading since 28 February 2026. The same headings and sentences are
+  also found in
   https://github.com/vxcozy/jobs-ive-design-architect, first committed on
   9 February 2026, which holds a guide and a README and no licence file,
   and a skill of the same name is in

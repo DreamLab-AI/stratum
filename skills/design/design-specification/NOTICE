@@ -1,0 +1,265 @@
+design-specification
+====================
+
+This skill was written for Stratum on 29 December 2026 and is under this
+repository's licence, AGPL-3.0-only. It adapts no other skill and
+carries no program. Its one data file, examples/brand.tokens.json, was
+made up for it.
+
+Follows its sources
+-------------------
+
+`references/sources.md` gives each source with its date, address and
+terms. The other files quote short passages, each in quotation marks,
+and summarise the rest in their own words. Every source was fetched on
+29 December 2026 from the address given. The terms are those each
+publisher states; they were read, not negotiated.
+
+    Design Tokens Format Module 2025.10 and Design Tokens Color Module
+    2025.10, Final Community Group Reports, 28 October 2025
+    https://www.designtokens.org/TR/2025.10/format/
+    https://www.designtokens.org/TR/2025.10/color/
+    Published by the Design Tokens Community Group under the W3C
+    Community Final Specification Agreement. Not a W3C Standard and not
+    on the W3C Standards Track, by their own status sections. Thirteen
+    sentences or parts of sentences of the first and one of the second
+    are quoted.
+
+    Web Content Accessibility Guidelines (WCAG) 2.2, W3C Recommendation,
+    12 December 2024
+    https://www.w3.org/TR/2024/REC-WCAG22-20241212/
+    The document carries this notice: "Copyright (c) 2020-2024 World Wide
+    Web Consortium. W3C(R) liability, trademark and document use rules
+    apply." (the two symbols are written out here), and is under the W3C
+    Document License, https://www.w3.org/copyright/document-license/.
+    Seventeen success criteria are named by number, name and level, and
+    a few words of eleven of them are quoted.
+
+    ARIA Authoring Practices Guide (APG), W3C Web Accessibility
+    Initiative, the pages "Read Me First" and "Dialog (Modal) Pattern"
+    https://www.w3.org/WAI/ARIA/apg/practices/read-me-first/
+    https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/
+    No date of their own; each carries a copyright line for 2026 and
+    says that W3C's permissive licence rules apply unless otherwise
+    noted. Four sentences or parts of sentences are quoted.
+
+    GOV.UK Service Manual, "Making prototypes", published 18 October
+    2016; Government Design Principles, last updated 2 April 2025; and
+    two pages of the GOV.UK Design System, "Colour" and "Contribution
+    criteria", which show no date
+    https://www.gov.uk/service-manual/design/making-prototypes
+    https://www.gov.uk/guidance/government-design-principles
+    https://design-system.service.gov.uk/styles/colour/
+    https://design-system.service.gov.uk/community/contribution-criteria/
+    Contains public sector information licensed under the Open
+    Government Licence v3.0. Eleven sentences or parts of sentences are
+    quoted.
+
+    U.S. Web Design System, the pages "Design tokens" and "Design
+    principles"
+    https://designsystem.digital.gov/design-tokens/
+    https://designsystem.digital.gov/design-principles/
+    A work of the United States government, in the public domain within
+    the United States and under CC0 1.0 elsewhere, by the licence file
+    of the site's repository. One phrase and one sentence are quoted.
+
+Named and not quoted: CSS Custom Properties for Cascading Variables
+Module Level 1 (W3C Candidate Recommendation Snapshot, 16 June 2022) and
+Media Queries Level 5 (W3C Working Draft, 19 February 2026), for what
+they define; the Design Tokens Resolver Module 2025.10, not read beyond
+its abstract; IBM's Carbon Design System, read, its terms for the words
+of its guidance not established; Google's Material Design 3 and Apple's
+Human Interface Guidelines, whose pages are drawn by script and were not
+read; ISO 9241-210:2019, sold and not read, its title compared with an
+encyclopaedia's article only; and Style Dictionary and Terrazzo, the two
+tools the Format Module names as examples.
+
+What was run
+------------
+
+All on 29 December 2026, on Linux x86-64 with Node 22.23.3, by a script
+kept outside the repository.
+
+- Every string in quotation marks in the guide, the five references and
+  this notice was compared with the fetched text, with the three public
+  files quoted in the last section but one and with `design-audit`: 74
+  strings, 64 of them distinct. All but four occurrences were found word
+  for word. The four are the title of the ISO standard, twice; one
+  heading shared by the guides of this module; and the WCAG notice
+  above, whose two symbols are written out. Each quotation in a row of
+  the table of `references/gate.md` was found inside the criterion that
+  row names, and each in the table of `references/tokens.md` inside the
+  section that row names.
+- The seventeen criteria of `references/gate.md` were compared by
+  number, name and level with the Recommendation, and sixteen section
+  references to the two token modules with their text, and 26 dates
+  and statements of status with the pages that give them.
+- `examples/brand.tokens.json` and the file printed in
+  `references/tokens.md` were read by Terrazzo 2.11.0 (`tz check`, then
+  `tz build` with its CSS plugin of the same version): no error, 30
+  tokens and 5 tokens built. The hexadecimal fallback of each of the
+  nine colours was recomputed from its components. Every custom
+  property in the style sheet printed in `references/tokens.md` is one
+  that the build of the example wrote. With its settings as installed
+  that tool stopped at two of five files made to be wrong and passed
+  three; `references/tokens.md` says which.
+- The style sheet printed in `references/tokens.md`, 20 declarations,
+  was parsed by Lightning CSS 1.33.0 with error recovery off: no error
+  and no warning. A sheet made to be wrong was refused by the same
+  call.
+- The four `stratum-uiux` commands of `references/direction.md` were
+  run as printed with version 0.4.0, built from this repository, and
+  each exited 0. The two tables of `references/gate.md` are, byte for
+  byte, what `stratum-uiux contrast` printed for those pairs, and each
+  role name in the second table resolves in the example file to the
+  colour printed beside it.
+- 52 relative links were followed: each leads to a file inside this
+  module, and each fragment to a heading in it.
+- The word sequences of every file were compared with the earlier text
+  described below, with every file of text, program text included, at
+  each of the 42 commits of the repository named there, and with the
+  four versions of a third skill named there. No file of the guide
+  shares a run of six words with any of them, but for one address,
+  https://www.w3.org/WAI/ARIA/apg, which the earlier text also gives.
+  The longest other shared run is five words. This notice holds three
+  more: the address of the repository named below and the two sentences
+  it quotes from that repository's files.
+
+Neither Terrazzo nor Lightning CSS is carried or needed.
+
+Follows
+-------
+
+- The finding, the kinds of evidence, the phrase "not checked: no
+  rendered interface" and the rule against claiming conformance are
+  those of `design-audit` in this module. The contrast calculation is
+  that skill's and `ui-ux-reference`'s command; nothing here computes.
+- The sections "Before starting", "Rules that do not bend" and "Limits"
+  are the pattern of the other guides written here for this module.
+- Four ideas of the earlier guides described below are here in other
+  words, because they are the job: decisions about colour, type and
+  layout are shown to a person before they are built on; small choices
+  need no asking; options come in twos or threes; and accessibility is
+  checked before delivery. No sentence of either guide is here.
+- `references/direction.md` follows the sequence of the earlier
+  twelve-line guide for the second slot: the brief and its
+  constraints, concepts that differ, a schema of tokens, the main task
+  with its empty and error states, narrow screens, and reduced motion.
+  The order is the order of the work; the words are not that guide's.
+
+Differs
+-------
+
+- The earlier text for the first slot was a body of design advice: what
+  good spacing, colour, type, motion and layout are, with figures for
+  each and code for one stack. This skill gives no such advice and no
+  figure that is not a quoted criterion. It is about where a project's
+  own values are written, who agrees to a new one, and what is measured
+  before anyone is asked.
+- The earlier text for the second slot was a list of named looks and
+  of designers and periods to imitate. This skill names no look and no
+  designer.
+- It is not organised as either was. It has no scale for spacing or
+  type, no table of durations, no list of things to avoid, no list of
+  tones and no checklist to tick.
+
+Not taken
+---------
+
+Two slots of this repository's compatibility catalogue carried the
+name of a third party's skill collection. The project that wrote
+skills for them had 17 files, 3,492 lines. None of them, and no
+sentence, table, heading, list, figure or example of theirs, is here.
+
+- The first, `bencium-controlled-ux-designer`, had a guide and nine
+  references. Three references (1,949 lines) are byte for byte files of
+  the plugin of that name in
+  https://github.com/bencium/bencium-marketplace at commit
+  00261c116a1daa02c7ade19d9ad2a6820a75913a. A fourth, of 594 lines,
+  has 204 of its 206 lines of twenty characters or more in the
+  plugin's file of the same name and differs in one passage. The other
+  five (721 lines) are passages of the plugin's guide: 434 of their 497
+  such lines, and 3,152 of their 3,429 sequences of eight words, are in
+  it. The guide, of 71 lines, shares five lines with it: its name and
+  four addresses.
+- That repository's history begins on 18 October 2025, and the first
+  of the three identical files is in its first commit; the other two
+  were added on 20 November 2025. The plugin's guide dates its version
+  1.0.0 to 18 October 2025. The earlier guide's history names a later
+  version whose date is in no file at any of the repository's 42
+  commits. The repository added an
+  MIT licence file at its root on 30 August 2026; its root README has
+  had a section headed "License" that reads "MIT" since 28 February
+  2026, and has linked that word to the file since 30 August 2026. The
+  plugin's manifest states no licence, and the plugin's own README has
+  said since the first commit: "Personal skill - use and modify as
+  needed for your projects."
+- The second, `bencium-creative`, had a guide and six references, 157
+  lines. No directory of that name is in that repository at any
+  commit. Of the 99 lines of twenty characters or more in the six
+  references, 30 are, as sequences of words, in the guide of the
+  plugin `bencium-impact-designer` there, whose directory and manifest
+  were first committed on 28 February 2026; most of its guide, 17 of
+  those 30 lines and six of the 27 names were in the repository from
+  22 November 2025 under `bencium-innovative-ux-designer`. All 27
+  names in the earlier list of looks are in that guide. That plugin's
+  manifest says it is "Based on Anthropic's
+  Frontend Designer Skill"; a skill `frontend-design` was first
+  committed to https://github.com/anthropics/skills on 12 November
+  2025, with an Apache-2.0 licence file beside it, and six of the 27
+  names stand in its list in the same order. The earlier guide, of
+  twelve lines, matches no line of either repository.
+- Five GitHub code searches were made on 29 December 2026, with
+  phrases of the public repository's files, and the first page of
+  results of each was read: among public repositories, 370 paths in
+  130 repositories as that run returned them. The README of this
+  module gives the queries. The first commit of each path was read
+  through an interface that does not follow a file that was moved.
+  The earliest first commit of a path outside that repository is of
+  26 February 2026, a copy of a file the repository has held since
+  20 November 2025. No path's first commit is earlier than the day on
+  which that repository's history first has the same file. The files
+  were not each compared with the text. A
+  search shows what it returned on a day: a path that was moved, a
+  repository since deleted, results past the first page and anything
+  outside GitHub are not in it, and a second run the same day
+  returned slightly different counts.
+- The text of the first slot is not carried, for three reasons that
+  are facts about the files and not about anyone. The licence file
+  was added more than ten months after the first of the files and
+  nine months after the other two. The plugin's own README states
+  other terms, which permit use and modification and do not mention
+  redistribution, while the root README says MIT. And the text cites
+  WCAG 2.1 and no later version, and gives 44 by 44 pixels as a
+  minimum beside Level AA, a figure that WCAG 2.2 gives at Level AAA
+  (2.5.5) while its Level AA criterion (2.5.8) gives 24 by 24, so it
+  could not be published here as checked. Whether to carry it on the
+  MIT terms is for this repository's owner; nothing here depends on
+  the answer.
+- No skill is published for the second slot. What its text taught is
+  covered by `ui-ux-reference` and, for choosing among directions, by
+  `references/direction.md` here; the module's README says which part
+  is where.
+
+Not checked
+-----------
+
+- Nothing in this skill was tested with users, and no interface has
+  been specified or built by its method.
+- Nothing was rendered. The example's focus indicator, its sizes and
+  its motion were measured or read from values and have not been seen.
+- Only the passages quoted or summarised were read in each document.
+  The Format Module's sections on groups, on references by JSON
+  Pointer and on composite types were not used. No tool but Terrazzo
+  2.11.0 read the token files.
+- What any browser does with the style sheet printed in
+  `references/tokens.md` was not tested.
+- The Resolver Module, Material Design 3, the Human Interface
+  Guidelines and ISO 9241-210 were not read.
+
+W3C, WCAG, WAI, ARIA, the Design Tokens Community Group, GOV.UK, the
+Government Digital Service, the U.S. Web Design System, IBM, Carbon,
+Google, Material Design, Apple, ISO, Wikipedia, GitHub, Anthropic,
+Style Dictionary, Terrazzo and Lightning CSS are named to identify
+documents, programs and their publishers. None of them is affiliated
+with this project or has reviewed this skill.
