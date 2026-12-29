@@ -13,12 +13,12 @@ mermaid-extract flow.mmd                  # or a Markdown file; --diagram all
 drawio-extract platform.drawio            # also .drawio.png, .drawio.svg; --page all
 ```
 
-`--json` gives every field, and `--max-rows N` a longer table than 40 rows. `mermaid-extract` 0.1.1 reads flowcharts, sequence, state (`stateDiagram-v2`) and entity diagrams and refuses other kinds by name. When a command stops with an error, report its message; do not guess at what it could not read.
+`--json` gives every field, and `--max-rows N` a longer table than 40 rows. `mermaid-extract` 0.1.2 reads flowcharts, sequence, state (`stateDiagram-v2`) and entity diagrams and refuses other kinds by name. When a command stops with an error, report its message; do not guess at what it could not read.
 
-They belong to a separate program and are not part of this skill: `diagram-ir`, from the organisation that publishes this repository, <https://github.com/DreamLab-AI/diagram-ir>, under MIT or Apache-2.0. Version 0.1.1 was on crates.io on 29 December 2026. It also has `diagram-self-check`, which section 9 of the guide uses. Someone who administers the workspace can install all three with:
+They belong to a separate program and are not part of this skill: `diagram-ir`, from the organisation that publishes this repository, <https://github.com/DreamLab-AI/diagram-ir>, under `(MIT OR Apache-2.0) AND MIT AND PSF-2.0`: its extractors are a Rust port of scripts from this skill's source, and its notice says so. Version 0.1.2 was on crates.io on 29 December 2026; the versions before it lack that notice and are yanked. It also has `diagram-self-check`, which section 9 of the guide uses. Someone who administers the workspace can install all three with:
 
 ```sh
-cargo install diagram-ir --version 0.1.1 --locked
+cargo install diagram-ir --version 0.1.2 --locked
 ```
 
 Do not install it unasked.
