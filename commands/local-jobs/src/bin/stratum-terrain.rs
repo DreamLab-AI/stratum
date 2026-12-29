@@ -255,3 +255,57 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn a_world_is_packed_whole_and_a_wrong_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("New World");
+        fs::create_dir_all(world.join("region")).unwrap();
+        let output = |name: &str| dir.path().join(name);
+        let refused = |name: &str, why: &str| {
+            let error = format!("{:#}", package(&world, &output(name)).unwrap_err());
+            assert!(error.contains(why), "{error}");
+        };
+        fs::write(world.join("level.dat"), b"level").unwrap();
+        // A region file is a table of 8192 bytes and then its chunks.
+        fs::write(world.join("region/r.0.0.mca"), [0; 8192]).unwrap();
+        refused("empty.zip", "missing level or region data");
+        let region: Vec<u8> = (0..100_000u32).map(|i| (i ^ (i >> 7)) as u8).collect();
+        fs::write(world.join("region/r.0.0.mca"), &region).unwrap();
+        fs::write(world.join("região.txt"), b"").unwrap();
+        package(&world, &output("world.zip")).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(output("world.zip")).unwrap()).unwrap();
+        let mut found = vec![];
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).unwrap();
+            assert_eq!(file.compression(), zip::CompressionMethod::Deflated);
+            let name = file.name().unwrap().to_string();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            found.push((name, bytes));
+        }
+        let expected = [
+            ("World/level.dat", b"level".to_vec()),
+            ("World/region/r.0.0.mca", region),
+            ("World/região.txt", vec![]),
+        ];
+        assert_eq!(found, expected.map(|(name, bytes)| (name.into(), bytes)));
+
+        // An existing file is kept, and neither a link nor an odd name goes in.
+        assert!(package(&world, &output("world.zip")).is_err());
+        fs::write(world.join("a:b"), b"").unwrap();
+        refused("name.zip", "invalid archive name");
+        fs::remove_file(world.join("a:b")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", world.join("link")).unwrap();
+        refused("link.zip", "unexpected world entry");
+        fs::remove_file(world.join("link")).unwrap();
+        fs::write(world.join("level.dat"), b"").unwrap();
+        refused("level.zip", "missing level or region data");
+    }
+}

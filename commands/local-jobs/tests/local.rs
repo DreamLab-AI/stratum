@@ -83,7 +83,7 @@ fn local_terrain() {
     );
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
     assert!(archive.by_name("World/level.dat").unwrap().size() > 0);
-    assert!(archive.file_names().any(|p| p.ends_with(".mca")));
+    assert!(archive.file_names().any(|p| p.unwrap().ends_with(".mca")));
     run(dir, TERRAIN, &args, 1);
     assert_eq!(fs::read(zip).unwrap(), bytes);
     run(dir, TERRAIN, &["osm-fetch", coords, "map.json"], 1);

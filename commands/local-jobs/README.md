@@ -25,6 +25,6 @@ cargo test --locked                        # what needs no external tool
 cargo test --locked -- --include-ignored   # everything; needs semgrep, gitleaks, trivy and arnis on PATH
 ```
 
-Two tests drive the real tools and are marked ignored, so a run without them says so instead of failing or passing silently. CI runs the first form. Both forms passed on 24 December 2026 in a workspace with the tools installed. Set `STRATUM_STORE` to a built skill store to test against the installed skills instead of this repository's.
+Two tests drive the real tools and are marked ignored, so a run without them says so instead of failing or passing silently. CI runs the first form. Both forms passed on 24 December 2026 in a workspace with the tools installed, at version 0.1.1; for 0.1.2 only the first was run, which packs a small world itself and reads it back. Set `STRATUM_STORE` to a built skill store to test against the installed skills instead of this repository's.
 
 A third job in the source these came from serves one project's own package catalogue and is not published.

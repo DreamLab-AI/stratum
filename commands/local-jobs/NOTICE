@@ -1,4 +1,4 @@
-stratum-local-jobs 0.1.1 (stratum-review, stratum-terrain)
+stratum-local-jobs 0.1.2 (stratum-review, stratum-terrain)
 First-party Stratum command, AGPL-3.0-only. Source-only: it is not packed
 as a standalone archive, because its tests read skill examples from the
 skills/ tree of https://github.com/DreamLab-AI/stratum.
@@ -10,3 +10,10 @@ sources and their licence notices with redistributed builds.
 Validation: unit and integration tests on Linux, including the tests that
 drive the external tools, in one workspace on 24 December 2026. No live
 workspace image or host deployment was tested.
+
+Version 0.1.2, 29 December 2026: the zip crate moved from 2 to 9, past six
+advisories, with deflate only as before. Both versions packed the same files
+under the same names with the same contents; the compressed bytes differ,
+because the compressor changed. A new test packs a small world and reads it
+back. The tests that drive arnis, semgrep,
+gitleaks and trivy were not run for this version.
