@@ -103,16 +103,17 @@ const WORDS_LIMIT: usize = 2_000;
 /// its address.
 pub const ITEM_BYTES: usize = 128;
 
-/// How many bytes of links and headings a run may still keep. They can be
-/// two characters long in the document, and far longer in memory.
+/// How many bytes of small things, such as links and headings, may still be
+/// kept. They can be two characters long in the document, and far longer in
+/// memory.
 pub struct Room(pub usize);
 
-/// The room for links and headings is used up.
+/// The room is used up.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Full;
 
 impl Room {
-    fn take(&mut self, words: usize) -> Result<(), Full> {
+    pub fn take(&mut self, words: usize) -> Result<(), Full> {
         self.0 = self.0.checked_sub(ITEM_BYTES + words).ok_or(Full)?;
         Ok(())
     }
@@ -267,14 +268,8 @@ impl Lines {
     }
 }
 
-/// Read a whole file: its front matter, then its body. For a check that
-/// holds one document at a time.
-pub fn read(text: &str) -> Document {
-    read_within(text, &mut Room(usize::MAX)).unwrap_or_default()
-}
-
-/// The same, for a check that holds many: it stops when the links and
-/// headings need more than the room left.
+/// Read a whole file: its front matter, then its body. It stops when the
+/// links and headings need more than the room left.
 pub fn read_within(text: &str, room: &mut Room) -> Result<Document, Full> {
     let (meta, body, first) = split(text);
     let lines = Lines::new(body, first);
@@ -423,7 +418,11 @@ pub fn percent_decode(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{percent_decode, read, split, Anchors, Meta};
+    use super::{percent_decode, read_within, split, Anchors, Document, Meta, Room};
+
+    fn read(text: &str) -> Document {
+        read_within(text, &mut Room(1 << 20)).expect("room")
+    }
 
     #[test]
     fn links_are_read_as_commonmark_reads_them() {

@@ -6,6 +6,7 @@
       "diagrams": 2,
       "file": "docs/diagrams/core/lanes.md",
       "revision": "abcdef1",
+      "revision_cut": false,
       "sources": [
         "../../out",
         "src/gone.ts",
@@ -15,7 +16,8 @@
         "../../out",
         "src/gone.ts"
       ],
-      "title": "Lanes"
+      "title": "Lanes",
+      "title_cut": false
     }
   ],
   "not_read": [],

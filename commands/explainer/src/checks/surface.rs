@@ -536,6 +536,25 @@ mod tests {
     }
 
     #[test]
+    fn the_limits_in_use() {
+        // As README.md gives them.
+        assert_eq!(LIMITS.searched, 134_217_728);
+        assert_eq!(LIMITS.joined, 536_870_912);
+        let cut = |imports: usize| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir(dir.path().join("app")).expect("mkdir");
+            let page = "import a from \"a\";\n".repeat(imports);
+            std::fs::write(dir.path().join("app/page.tsx"), page).expect("write");
+            let report = super::run(dir.path().to_str().expect("UTF-8"), 40).expect("report");
+            report.json["routes"][0]["found"]["components_cut"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        assert_eq!(cut(1_000), None);
+        assert_eq!(cut(1_001).as_deref(), Some("more than 1000 imports"));
+    }
+
+    #[test]
     fn addresses() {
         for (file, route, kind) in [
             ("app/page.tsx", "/", Kind::Page),

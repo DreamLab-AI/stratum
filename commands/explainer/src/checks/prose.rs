@@ -4,8 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::{
-    docs::check_size,
-    markdown,
+    docs::{check_size, read_alone},
     report::{count, escape, Refusal, Report},
     tree::named_text,
 };
@@ -154,10 +153,11 @@ pub fn run(files: &[&str], allow: Option<&str>) -> Result<Report, Refusal> {
         let text =
             named_text(file).map_err(|e| Refusal(format!("{}: {}", escape(file), e.reason())))?;
         check_size(file, &text)?;
+        let doc = read_alone(&text).map_err(|why| Refusal(format!("{}: {why}", escape(file))))?;
         let mut total = 0usize;
         let mut hits: Vec<Value> = Vec::new();
         let mut shown = String::new();
-        for block in markdown::read(&text).prose {
+        for block in doc.prose {
             let words = words(&block.text);
             total += words.len();
             // A word covered by an allowed phrase is not looked at.

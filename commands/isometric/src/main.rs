@@ -74,24 +74,18 @@ fn main() -> ExitCode {
     };
     match args.first().map(String::as_str) {
         None => usage_error("no subcommand"),
-        Some("--help" | "-h" | "help") => {
-            print!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some("--version" | "-V") => {
-            println!("stratum-isometric {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
+        Some("--help" | "-h" | "help") => print(USAGE),
+        Some("--version" | "-V") => print(&format!(
+            "stratum-isometric {}\n",
+            env!("CARGO_PKG_VERSION")
+        )),
         Some("icons") => {
             if args.len() != 1 {
                 return usage_error("`icons` takes no argument");
             }
             let mut list = GENERIC_ICONS.join("\n");
             list.push('\n');
-            match emit(&list) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(code) => code,
-            }
+            print(&list)
         }
         Some("check") => run_check(&args[1..]),
         Some(other) => usage_error(&format!("unknown subcommand {}", report::escape(other))),
@@ -169,6 +163,12 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 }
 
+/// Write a text that is all the command has to say, and give the status to
+/// exit with.
+fn print(text: &str) -> ExitCode {
+    emit(text).err().unwrap_or(ExitCode::SUCCESS)
+}
+
 /// Write the whole report to standard output, or say why not and give the
 /// status to exit with. The descriptor is written to directly, because
 /// the standard library's handle reports a write to a bad descriptor as a
@@ -181,7 +181,10 @@ fn emit(text: &str) -> Result<(), ExitCode> {
         .as_fd()
         .try_clone_to_owned()
         .map(File::from)
-        .and_then(|mut out| out.write_all(text.as_bytes()));
+        .and_then(|mut out| {
+            out.write_all(text.as_bytes())?;
+            out.flush()
+        });
     written.map_err(|e| {
         complain(format_args!(
             "cannot write to standard output: {}",

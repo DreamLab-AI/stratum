@@ -989,3 +989,63 @@ fn a_million_headings_are_refused() {
     let limit = "docs: links and headings that take more than 134217728 bytes";
     assert!(stderr(&out).contains(limit), "{}", stderr(&out));
 }
+
+#[test]
+fn a_document_read_alone_has_the_same_limit() {
+    // Pictures one inside another, of which each keeps 2,000 bytes of the
+    // words of the innermost; and a million headings.
+    let deep = 70_000;
+    let nested = format!(
+        "{}{}{}\n\n```dot\nx\n```\n",
+        "![".repeat(deep),
+        "w".repeat(2_000),
+        "]()".repeat(deep)
+    );
+    let dir = tree(&[
+        ("diagrams/a.md", &nested),
+        ("diagrams/b.md", "# B\n\n```dot\nx\n```\n"),
+        ("c.md", &"#\n".repeat(1 << 20)),
+    ]);
+    let limit = "links and headings that take more than 134217728 bytes, counting 128 for each beside its words";
+    let out = run(dir.path(), &["diagrams", "--repo", "."]);
+    assert_eq!(out.status.code(), Some(0));
+    let shown = stdout(&out);
+    assert!(shown.starts_with("diagrams/b.md: B: 1 diagram,"), "{shown}");
+    let line = format!("\nnot read: diagrams/a.md: {limit}\n");
+    assert!(shown.contains(&line), "{shown}");
+    for args in [&["prose", "c.md"][..], &["ledger", "--repo", ".", "c.md"]] {
+        let out = run(dir.path(), args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let why = format!("stratum-explainer: c.md: {limit} (");
+        assert!(stderr(&out).starts_with(&why), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_long_title_or_revision_is_cut_and_the_report_says_so() {
+    let (whole, long) = ("\u{e9}".repeat(200), "\u{e9}".repeat(201));
+    let text = |t: &str| format!("---\ncommit: {t}\n---\n# {t}\n\n```dot\nx\n```\n");
+    let dir = tree(&[
+        ("diagrams/a.md", &text(&whole)),
+        ("diagrams/b.md", &text(&long)),
+    ]);
+    let printed = "\\u{e9}".repeat(200);
+    let out = run(dir.path(), &["diagrams", "--repo", "."]);
+    let rest = "1 diagram, 0 source files named, at revision";
+    assert!(
+        stdout(&out).starts_with(&format!(
+            "diagrams/a.md: {printed}: {rest} {printed}\ndiagrams/b.md: {printed} [cut]: {rest} {printed} [cut]\n"
+        )),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(dir.path(), &["diagrams", "--repo", ".", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("JSON");
+    for (at, cut) in [(0, false), (1, true)] {
+        let topic = &json["documents"][at];
+        for key in ["title", "revision"] {
+            assert_eq!(topic[key], whole.as_str());
+            assert_eq!(topic[format!("{key}_cut")], cut);
+        }
+    }
+}

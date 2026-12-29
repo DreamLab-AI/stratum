@@ -19,8 +19,9 @@ pub const PAGE_LIMIT: usize = 5_000;
 pub const PAGE_BYTES: usize = 2 << 20;
 /// The most bytes of documents held in one run.
 pub const DOCS_BYTES: usize = 64 << 20;
-/// The most bytes the links and headings of all documents take, counting
-/// [`ITEM_BYTES`] for each beside its words and address.
+/// The most bytes the links and headings of all documents held at once take,
+/// counting [`ITEM_BYTES`] for each beside its words and address. A check
+/// that holds one document at a time gives each this much.
 const KEPT_BYTES: usize = 128 << 20;
 
 pub struct Docs {
@@ -84,7 +85,7 @@ impl Docs {
             let mut doc = markdown::read_within(&text, &mut room).map_err(|Full| {
                 refuse(
                     path,
-                    &format!("links and headings that take more than {kept} bytes, counting {ITEM_BYTES} for each beside its words; check fewer documents at a time"),
+                    &format!("{}; check fewer documents at a time", too_many(kept)),
                 )
             })?;
             doc.slim();
@@ -203,6 +204,17 @@ impl Docs {
             _ => broken("no heading there has that fragment"),
         }
     }
+}
+
+fn too_many(kept: usize) -> String {
+    format!("links and headings that take more than {kept} bytes, counting {ITEM_BYTES} for each beside its words")
+}
+
+/// Read a document that is held alone. It has the room that all documents
+/// have together where they are held at once, so none passes one check and
+/// is too much for another. The error is the reason, without a name.
+pub fn read_alone(text: &str) -> Result<Document, String> {
+    markdown::read_within(text, &mut Room(KEPT_BYTES)).map_err(|Full| too_many(KEPT_BYTES))
 }
 
 pub fn check_size(name: &str, text: &str) -> Result<(), Refusal> {
