@@ -4,10 +4,11 @@
 # font pairings, UX guidelines, chart types and per-stack implementation
 # notes, and a starting design system generated from them. The data tables,
 # the generator's method and two reference files are from the MIT-licensed
-# UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Three more
+# UI/UX Pro Max skill (nextlevelbuilder/ui-ux-pro-max-skill). Four more
 # skills were written here and carry nothing of another's: an audit
-# method, a guide to reviewing type, and a guide to the design of work
-# between a person and an AI assistant. Nothing is fetched at run time.
+# method, a guide to reviewing type, a guide to the design of work
+# between a person and an AI assistant, and a guide to building to a
+# written design specification. Nothing is fetched at run time.
 #
 # Select it when building a store:
 #
@@ -59,5 +60,21 @@ class = "prompt"
 # them.
 [[skill]]
 name = "relationship-design"
+action = "keep"
+class = "prompt"
+
+# A guide to building an interface to a written design specification,
+# written here from cited sources: the Design Tokens Format Module,
+# WCAG 2.2, the ARIA Authoring Practices Guide and two governments'
+# published guidance. It carries one made-up token file and no program.
+# Its contrast measurements use `stratum-uiux contrast` where that
+# command is installed, as `design-audit` does, and its search for a
+# direction uses `stratum-uiux` as `ui-ux-reference` describes; neither
+# is declared, because a declared command is a required one and the
+# guide's reading and decision record need none. Nothing is fetched.
+# Named bencium-controlled-ux-designer in Agentbox and in
+# deploy/skills/catalogue.toml until 29 December 2026.
+[[skill]]
+name = "design-specification"
 action = "keep"
 class = "prompt"

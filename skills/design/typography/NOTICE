@@ -184,7 +184,9 @@ sentence, table, heading or example of theirs, is here.
   and the characters + . / : & ; - after Markdown's marks, brackets and
   quotation marks are replaced by spaces, and every position counts;
   other ways of splitting words give between a quarter and a third.) That repository first committed the three files on
-  28 February 2026 and an MIT licence file on 30 August 2026.
+  28 February 2026 and an MIT licence file on 30 August 2026; its root
+  README has read "MIT" under a "License" heading since 28 February
+  2026.
 - The third file and the plugin's guide say the rules are distilled
   from Matthew Butterick's "Practical Typography", and a comment in
   the templates names the same book for its rules. That book is published on the web at

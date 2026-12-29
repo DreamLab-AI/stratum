@@ -117,10 +117,10 @@ rewrites = []
 notes = "One person's personal stack preferences (Next.js, Tailwind v3, Mac M2), scoped to his own repos; not a workspace convention."
 
 [[skill]]
-name = "bencium-controlled-ux-designer"
+name = "design-specification"
 action = "overlay"
 class = "prompt"
-notes = "Use the project brand workflow and authorised preview checks."
+notes = "Use the project brand workflow and authorised preview checks. Named bencium-controlled-ux-designer in Agentbox and here until 29 December 2026."
 
 [[skill]]
 name = "bencium-creative"
