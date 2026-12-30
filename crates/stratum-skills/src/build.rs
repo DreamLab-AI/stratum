@@ -173,7 +173,7 @@ fn resolve_layers<'a>(
                     action: Action::Overlay,
                     ..e.clone()
                 }),
-                Some(base) if base.action.carried() || base.action == Action::Overlay => {}
+                Some(base) if base.action.available() => {}
                 Some(_) => bail!(
                     "{}: module {} offers a skill the catalogue merges or drops",
                     e.name,
@@ -196,12 +196,17 @@ fn resolve_layers<'a>(
     }
     if let Some(dir) = layers.overlay {
         for e in crate::catalogue::load(&dir.join("catalogue.toml"))? {
+            let base = entries.iter().find(|base| base.name == e.name);
+            if let Some(base) = base.filter(|base| base.action == Action::Merge) {
+                bail!(
+                    "{}: the catalogue merges it into {}, so an overlay cannot supply it",
+                    e.name,
+                    base.merge_into
+                );
+            }
             if e.action != Action::Keep
                 || !(replacements.contains_key(&e.name)
-                    || entries.iter().any(|base| {
-                        base.name == e.name
-                            && (base.action.carried() || base.action == Action::Overlay)
-                    }))
+                    || base.is_some_and(|base| base.action.available()))
             {
                 bail!(
                     "{}: replacements must keep an existing carried skill or declared overlay slot",

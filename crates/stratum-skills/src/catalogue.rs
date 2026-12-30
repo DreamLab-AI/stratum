@@ -51,6 +51,12 @@ impl Action {
     pub(crate) fn carried(self) -> bool {
         matches!(self, Self::Keep | Self::Adapt)
     }
+
+    /// Whether a store can hold a skill of this name: a carried one, or one
+    /// that a module or an overlay supplies.
+    pub(crate) fn available(self) -> bool {
+        self.carried() || self == Self::Overlay
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,7 +65,7 @@ struct File {
 }
 
 /// Reads and checks a catalogue: names are unique, and every merge names a
-/// carried skill.
+/// carried skill or an overlay slot.
 ///
 /// # Errors
 ///
@@ -81,10 +87,10 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
             let ok = file
                 .skill
                 .iter()
-                .any(|o| o.name == e.merge_into && o.action.carried());
+                .any(|o| o.name == e.merge_into && o.action.available());
             if !ok {
                 bail!(
-                    "{}: merges into {:?}, which is not carried",
+                    "{}: merges into {:?}, which is neither carried nor an overlay slot",
                     e.name,
                     e.merge_into
                 );

@@ -195,6 +195,77 @@ fn sm5_a_module_replaces_a_carried_skill_but_not_a_merged_or_dropped_one() {
     }
 }
 
+/// The decision `merge`: what it may name, and what it does to a module and
+/// to a project overlay that still offer the name.
+#[test]
+fn sm14_a_merged_name_points_to_a_skill_a_store_can_hold_and_is_refused_elsewhere() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = |decided: &str| {
+        let dir = tmp.path().join(format!("base-{decided}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("catalogue.toml");
+        fs::write(
+            &path,
+            format!(
+                "[[skill]]\nname = \"old\"\naction = \"merge\"\nmerge_into = \"new\"\n\
+                 class = \"prompt\"\n\n[[skill]]\nname = \"new\"\naction = \"{decided}\"\n\
+                 merge_into = \"old\"\nclass = \"prompt\"\n"
+            ),
+        )
+        .expect("write");
+        path
+    };
+    let supplied = tmp.path().join("new");
+    skills(&supplied, &["new"], "keep", "the new skill");
+    let old = tmp.path().join("old");
+    skills(&old, &["old"], "keep", "the old skill");
+    let store = |catalogue: &Path, out: &Path, more: &[&str]| {
+        let source = catalogue.parent().expect("directory");
+        let fixed = [
+            "build",
+            "--source",
+            text(source),
+            "--catalogue",
+            text(catalogue),
+            "--out",
+            text(out),
+        ];
+        run(&[&fixed, more].concat())
+    };
+
+    // Into an overlay slot, filled by a module.
+    let slot = base("overlay");
+    let out = tmp.path().join("store");
+    let built = store(&slot, &out, &["--strict", "--module", text(&supplied)]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(index(&out), ["new"]);
+
+    // Into a name that no store can hold.
+    for decided in ["drop", "merge"] {
+        let out = tmp.path().join(format!("store-{decided}"));
+        let built = store(&base(decided), &out, &[]);
+        assert!(!built.status.success(), "{decided}");
+        let err = stderr(&built);
+        assert!(
+            err.contains("old: merges into \"new\", which is neither carried nor an overlay slot"),
+            "{err}"
+        );
+        assert!(!out.join("index.json").exists());
+    }
+
+    // The old name, still offered by a module or by a project's overlay.
+    for (option, says) in [
+        ("--module", "offers a skill the catalogue merges or drops"),
+        ("--overlay", "old: the catalogue merges it into new"),
+    ] {
+        let out = tmp.path().join(format!("store{option}"));
+        let built = store(&slot, &out, &[option, text(&old)]);
+        assert!(!built.status.success(), "{option}");
+        assert!(stderr(&built).contains(says), "{}", stderr(&built));
+        assert!(!out.join("index.json").exists());
+    }
+}
+
 #[test]
 fn sm6_a_project_overlay_replaces_a_module_skill() {
     let tmp = tempfile::tempdir().expect("tempdir");

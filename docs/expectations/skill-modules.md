@@ -4,7 +4,7 @@ Decision: [D29](../design/skill-modules.md). Builder: [`stratum-skills`](../crat
 
 ## Status of this contract
 
-Revision 1 (19 December 2026), written with the build. Every case marked **tests** is checked by `cargo test -p stratum-skills --test modules`. The **host** case has not been run.
+Revision 2 (30 December 2026) adds SM14. Revision 1 (19 December 2026) was written with the build. Every case marked **tests** is checked by `cargo test -p stratum-skills --test modules`. The **host** case has not been run.
 
 | Case | Expectation | Checked by |
 |---|---|---|
@@ -21,5 +21,6 @@ Revision 1 (19 December 2026), written with the build. Every case marked **tests
 | SM11 | No published skill declares a sidecar, an `app:` requirement, or a command beginning `stratum` other than `stratum-skills`, `stratum` and the executables that an add-on under `commands/` provides. | tests |
 | SM12 | No published file holds a private-range address, a home directory path, private key material or a token of a known shape; no relative link climbs out of its module, except to an add-on published under `commands/`, `sidecars/`, `jobs/` or `providers/`; and no module holds compiled Python (`__pycache__`, `.pyc`), which embeds the path it was built at. | tests |
 | SM13 | In a workspace whose store was built with a module, `stratum-skills check` lists the module's skills with their missing commands, and `skills_search` finds one by its description. | host |
+| SM14 | A catalogue entry with `action = "merge"` names, in `merge_into`, a skill the catalogue carries or an `overlay` slot; any other target is refused. A module that offers the merged name is refused with `merges or drops`, and a project `--overlay` that does is refused with the name it was merged into. No index is written. | tests |
 
 SM12 is a net for accidents. It cannot tell that text is fit to publish: that is the reading recorded in the decision.
