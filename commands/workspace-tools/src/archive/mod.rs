@@ -5,8 +5,8 @@ mod sources;
 
 use crate::network;
 use anyhow::{ensure, Context, Result};
-use chrono::{Months, NaiveDate, Utc};
 use clap::Parser;
+use jiff::{civil::Date, tz::Offset, Span, Timestamp};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,9 +35,9 @@ struct Args {
     #[arg(long, default_value_t = 6)]
     months: u32,
     #[arg(long,value_parser=date)]
-    date_start: Option<NaiveDate>,
+    date_start: Option<Date>,
     #[arg(long,value_parser=date)]
-    date_end: Option<NaiveDate>,
+    date_end: Option<Date>,
     /// Limit new attempts per run. Already archived IDs do not consume this budget.
     #[arg(long)]
     max_episodes: Option<usize>,
@@ -60,12 +60,13 @@ fn valid(id: &str) -> bool {
 fn watch(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
-fn date(raw: &str) -> Result<NaiveDate> {
+fn date(raw: &str) -> Result<Date> {
     ensure!(
         raw.len() == 8 && raw.bytes().all(|c| c.is_ascii_digit()),
         "expected YYYYMMDD"
     );
-    Ok(NaiveDate::parse_from_str(raw, "%Y%m%d")?)
+    let day = Date::new(raw[..4].parse()?, raw[4..6].parse()?, raw[6..].parse()?);
+    day.ok().context("input is out of range")
 }
 fn directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
@@ -125,7 +126,7 @@ enum Outcome {
     Newer,
     Archived,
 }
-fn archive(a: &Args, id: &str, start: NaiveDate, end: NaiveDate) -> Result<Outcome> {
+fn archive(a: &Args, id: &str, start: Date, end: Date) -> Result<Outcome> {
     let temp = tempfile::tempdir()?;
     let m = input::metadata(a, id, temp.path())?;
     let published = date(m["upload_date"].as_str().context("missing date")?)?;
@@ -156,6 +157,14 @@ fn archive(a: &Args, id: &str, start: NaiveDate, end: NaiveDate) -> Result<Outco
     Ok(Outcome::Archived)
 }
 
+/// The day that many months earlier, or the last of a shorter month.
+fn months_before(end: Date, months: u32) -> Result<Date> {
+    let start = Span::new()
+        .try_months(months)
+        .and_then(|months| end.checked_sub(months));
+    start.ok().context("invalid month range")
+}
+
 pub async fn run() -> Result<()> {
     let a = Args::parse();
     ensure!(
@@ -170,12 +179,12 @@ pub async fn run() -> Result<()> {
         a.old_streak == 0 || a.channel.is_some(),
         "old-streak requires newest-first channel"
     );
-    let end = a.date_end.unwrap_or_else(|| Utc::now().date_naive());
+    let end = a
+        .date_end
+        .unwrap_or_else(|| Offset::UTC.to_datetime(Timestamp::now()).date());
     let start = match a.date_start {
         Some(day) => day,
-        None => end
-            .checked_sub_months(Months::new(a.months))
-            .context("invalid month range")?,
+        None => months_before(end, a.months)?,
     };
     ensure!(
         start <= end && a.max_episodes != Some(0),
@@ -231,4 +240,42 @@ pub async fn run() -> Result<()> {
     )?;
     ensure!(failed == 0, "retry failed episodes with the same command");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The expected values in the two tables are what `chrono` 0.4.45 gave.
+    #[test]
+    fn days_and_months_as_before() {
+        for (text, expected) in [
+            ("20240229", "2024-02-29"),
+            ("00000101", "0000-01-01"),
+            ("99991231", "9999-12-31"),
+            ("20230229", "input is out of range"),
+            ("20241301", "input is out of range"),
+            ("20240100", "input is out of range"),
+            ("2024-1-1", "expected YYYYMMDD"),
+            ("240101", "expected YYYYMMDD"),
+        ] {
+            let read = date(text).map_or_else(|e| format!("{e:#}"), |day| day.to_string());
+            assert_eq!(read, expected, "{text}");
+        }
+        for (end, months, expected) in [
+            ("20240331", 1, "2024-02-29"),
+            ("20230331", 1, "2023-02-28"),
+            ("20240831", 6, "2024-02-29"),
+            ("20240229", 12, "2023-02-28"),
+            ("20240115", 0, "2024-01-15"),
+        ] {
+            let start = months_before(date(end).unwrap(), months).unwrap();
+            assert_eq!(start.to_string(), expected, "{end} {months}");
+        }
+        // Before the first year that jiff counts. chrono took the first two.
+        for months in [200_000, 3_000_000, u32::MAX] {
+            let error = months_before(date("20240115").unwrap(), months).unwrap_err();
+            assert_eq!(error.to_string(), "invalid month range", "{months}");
+        }
+    }
 }
