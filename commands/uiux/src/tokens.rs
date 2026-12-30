@@ -35,6 +35,10 @@ pub(crate) const FILE_LIMIT: usize = 4 << 20;
 /// The longest path of a token or group, in bytes. Every token carries its
 /// path, so without a bound one long group name would be copied into each.
 pub(crate) const PATH_LIMIT: usize = 512;
+/// The most tokens and groups, counted together. Each keeps its path, and
+/// `--json` prints up to three paths for each token, so a file of
+/// [`FILE_LIMIT`] with one long group name would be copied many times over.
+pub(crate) const ENTRY_LIMIT: usize = 20_000;
 /// The most errors, and the most notes, kept and printed. The rest are
 /// counted.
 pub(crate) const FINDING_LIMIT: usize = 1000;
@@ -318,6 +322,8 @@ pub(crate) struct File<'a> {
     tokens: Vec<Token<'a>>,
     index: HashMap<String, usize>,
     groups: HashSet<String>,
+    /// The tokens and groups met so far, held to [`ENTRY_LIMIT`].
+    entries: usize,
     errors: Findings,
     notes: Findings,
 }
@@ -333,12 +339,14 @@ pub(crate) fn parse(text: &str) -> Result<Value> {
 
 impl<'a> File<'a> {
     /// Check a parsed file. Refused: a file that uses `$extends` or `$ref`,
-    /// and one with a path over [`PATH_LIMIT`].
+    /// one with a path over [`PATH_LIMIT`], and one with more tokens and
+    /// groups than [`ENTRY_LIMIT`].
     pub(crate) fn check(root: &'a Value) -> Result<Self> {
         let mut file = Self {
             tokens: Vec::new(),
             index: HashMap::new(),
             groups: HashSet::new(),
+            entries: 0,
             errors: Findings::default(),
             notes: Findings::default(),
         };
@@ -446,6 +454,13 @@ impl<'a> File<'a> {
                 continue;
             }
             empty = false;
+            if child.is_object() {
+                self.entries += 1;
+                ensure!(
+                    self.entries <= ENTRY_LIMIT,
+                    "the file holds more than {ENTRY_LIMIT} tokens and groups"
+                );
+            }
             let place = if path.is_empty() {
                 name.clone()
             } else {
@@ -1034,6 +1049,11 @@ impl Check<'_, '_> {
                             SECTION,
                             format!("{at}.components[{place}]: not a number or \"none\""),
                         );
+                    } else if number.is_none() && space == Some("srgb") {
+                        self.notes.push((
+                            "Color 4.1.1",
+                            format!("{at}.components[{place}]: \"none\" is read as 0"),
+                        ));
                     } else if let (Some(number), Some(ranges)) = (number, ranges) {
                         if !ranges[place].holds(number) {
                             self.error(

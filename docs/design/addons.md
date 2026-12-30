@@ -229,6 +229,8 @@ The results are not the same as the private program's: the tables are eleven mon
 
 **Three skills merged, and `stratum-uiux tokens`, 30 December 2026.** The owner decided that `bencium-creative`, `open-design` and `sparc-methodology` are merged into published skills and that what is mechanical becomes Rust. [D29](skill-modules.md#three-names-merged-30-december-2026) has the decision, what went where, and what an overlay must change. No text was carried (point 1), and no brand description (point 2). `stratum-uiux` 0.5.0 gains `tokens`, which checks a file in the Design Tokens format 2025.10 strictly and prints the colour pairs a person names for `contrast`. It does not read `$extends` or `$ref` and refuses a file that uses them. No score is computed for the critique, because nothing mechanical here measures whether a design is good. No skill, module or command directory was added, and nothing was released.
 
+**A limit on the tokens of one file, 30 December 2026.** A review of `stratum-uiux tokens` found that a 4 MiB file with 203,032 tokens under one 500-byte group name took 1.7 GB with `--json` and wrote 224 MB. Version 0.5.1 refuses a file with more than 20,000 tokens and groups together, before their paths are stored. The largest file in sixteen npm packages of design systems and token tools held 5,194. At the limit the costliest file tried, with a group name of 500 control characters, takes 375 MiB and writes 126 MB; one with a plain name of that length takes 177 MiB and writes 24 MB. It also notes an sRGB component that is `"none"`, which it reads as 0. Version 0.5.0 was in no release.
+
 ## Open points
 
 - Who maintains the dated legal references published under D29, which this record does not settle.
