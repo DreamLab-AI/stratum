@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use thiserror::Error;
 
-use super::unread::Unread;
+use super::unread::{one_line, Unread};
 
 /// Errors raised while locating or reading LaTeX sources.
 #[derive(Debug, Error)]
@@ -245,7 +245,8 @@ pub fn find_main(dir: &Path) -> Result<PathBuf, TexError> {
             dir: dir.to_path_buf(),
             candidates: found
                 .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                .filter_map(|p| p.file_name())
+                .map(|n| one_line(&n.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(", "),
         }),
@@ -565,6 +566,16 @@ mod tests {
         assert!(!p.text().contains("SECRET"));
         assert_eq!(p.missing.len(), 2);
         assert_eq!(p.includes.len(), 2);
+    }
+
+    #[test]
+    fn candidate_main_files_stay_on_one_line() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["a\n.tex", "b.tex"] {
+            std::fs::write(d.path().join(name), "\\documentclass{article}\n").unwrap();
+        }
+        let message = find_main(d.path()).unwrap_err().to_string();
+        assert!(message.contains(": a\\n.tex, b.tex;"), "{message}");
     }
 
     #[test]
