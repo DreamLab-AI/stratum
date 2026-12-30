@@ -784,6 +784,66 @@ fn the_syntax_in_a_warning_restores_the_numbers() {
     assert_eq!(last_column(&csv, &script), expected);
 }
 
+/// A file with many such columns, or with a very long name, does not flood standard error.
+#[test]
+fn many_columns_and_long_names_keep_the_warnings_short() {
+    let dir = Dir::new("many");
+    let csv = dir.file("start.csv", b"start\n1\n");
+    let names: Vec<&'static str> = (1..=23).map(|i| &*format!("c{i}").leak()).collect();
+    for (count, lines) in [(20, 20), (21, 21), (23, 21)] {
+        // The columns of the table writer end at Z.
+        let head = names[..count].iter().map(|name| Text(name)).collect();
+        let rows = vec![head, vec![Date(10., 3, ""); count]];
+        let path = dir.file("many.xlsx", &xlsx(&[("a", rows)], "0 kg"));
+        let mut runs = vec![run(&path, "CODEBOOK.\n", &[])];
+        runs.extend(script_routes(&path).map(|(_, script)| run(&csv, &script, &[])));
+        for (status, _, err) in runs {
+            assert_eq!(status, Some(0), "{err}");
+            assert_eq!(err.lines().count(), lines, "{err}");
+            let last = err.lines().last().unwrap();
+            let rest = format!(": {} more columns", count.saturating_sub(20));
+            assert_eq!(last.contains(&rest), count > 20, "{last}");
+            assert_eq!(last.contains("CODEBOOK"), count > 20, "{last}");
+        }
+    }
+    let names: [&'static str; 4] = [
+        "m".repeat(64),
+        "n".repeat(65),
+        "ж".repeat(65),
+        "l".repeat(32_767),
+    ]
+    .map(|name| &*name.leak());
+    let cells = [10., 9., 8., 7.].map(|v| Date(v, 3, "")).to_vec();
+    let rows = vec![names.map(Text).to_vec(), cells];
+    let path = dir.file("long.xlsx", &xlsx(&[("a", rows)], "0 kg"));
+    let (_, _, err) = run(&path, "CODEBOOK.\n", &[]);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 4);
+    let mut script = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        assert!(line.len() < 1200, "{line}");
+        let fix = remedy(line);
+        assert_eq!(
+            line.contains("too long for a line of syntax"),
+            i > 0,
+            "{line}"
+        );
+        let expected = [names[0], "v2", "v3", "v4"][i];
+        let compute = format!("COMPUTE {expected}_n={expected}.");
+        assert!(fix.ends_with(&compute), "{line}");
+        script += &format!("{fix}\nDESCRIPTIVES /VARIABLES={expected}_n.\n");
+    }
+    let (status, out, err) = run(&path, &script, &[]);
+    assert_eq!(status, Some(0), "{err}");
+    let out: Value = serde_json::from_str(&out).unwrap();
+    let results = out["results"].as_array().unwrap().iter();
+    let means: Vec<f64> = results
+        .filter(|r| r["command"] == "DESCRIPTIVES")
+        .map(|r| r["result"][0]["mean"].as_f64().unwrap())
+        .collect();
+    assert_eq!(means, [10., 9., 8., 7.]);
+}
+
 /// An OLE2 file whose table of sectors names itself as its own next part (RUSTSEC-2026-0436).
 fn endless_ole2() -> Vec<u8> {
     let mut file = vec![0; 1024];

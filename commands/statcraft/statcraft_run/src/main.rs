@@ -49,6 +49,11 @@ fn open(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+/// As many columns of one file get a warning of their own, each a long line.
+const WARNINGS: usize = 20;
+/// The longest column name, in characters, that a warning shows whole. A cell holds 32,767.
+const SHOWN: usize = 64;
+
 /// The syntax that makes a number of a column in a new variable, and the name of that variable.
 /// `taken` holds the names in use, in lower case, and gains the new ones: the lines for several
 /// columns are run one after another.
@@ -65,12 +70,17 @@ fn to_number(name: &str, index: usize, taken: &mut HashSet<String>) -> (String, 
     // An expression reads names in ASCII only, and takes these for operators.
     let operators = ["and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge"];
     let ascii = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    if name.chars().all(ascii) && !operators.contains(&name.to_ascii_lowercase().as_str()) {
+    let long = name.chars().count() > SHOWN;
+    if !long && name.chars().all(ascii) && !operators.contains(&name.to_ascii_lowercase().as_str())
+    {
         let new = free(format!("{name}_n"));
         return (format!("COMPUTE {new}={name}."), new);
     }
-    let ascii_name = name.replace(|c| !ascii(c), "_");
-    let plain = free(format!("v{}_{ascii_name}", index + 1));
+    let plain = free(if long {
+        format!("v{}", index + 1)
+    } else {
+        format!("v{}_{}", index + 1, name.replace(|c| !ascii(c), "_"))
+    });
     let new = free(format!("{plain}_n"));
     let rename = json!({ "col_index": index, "new_name": plain });
     (
@@ -85,16 +95,18 @@ fn to_number(name: &str, index: usize, taken: &mut HashSet<String>) -> (String, 
 fn warn_of_dates(table: &RawTable, path: &Path, before_merge: bool) {
     let names = table.columns.iter().map(|c| c.name.to_ascii_lowercase());
     let mut taken: HashSet<String> = names.collect();
+    let mut found = 0;
     for (index, column) in table.columns.iter().enumerate() {
-        let texts = column.values.iter().filter_map(|value| match value {
-            RawValue::Text(text) => Some(text),
-            _ => None,
+        // A column without any text, an empty one too, is numeric to the engine.
+        let numbers = column.values.iter().all(|value| match value {
+            RawValue::Text(text) => text.parse::<f64>().is_ok(),
+            _ => true,
         });
-        let mut texts = texts.peekable();
-        if column.data_type != RawDataType::Text
-            || texts.peek().is_none()
-            || !texts.all(|text| text.parse::<f64>().is_ok())
-        {
+        if column.data_type != RawDataType::Text || !numbers {
+            continue;
+        }
+        found += 1;
+        if found > WARNINGS {
             continue;
         }
         let (syntax, new) = to_number(&column.name, index, &mut taken);
@@ -103,11 +115,24 @@ fn warn_of_dates(table: &RawTable, path: &Path, before_merge: bool) {
         } else {
             format!("run this directly after the file is opened, and use {new}: {syntax}")
         };
+        let mut name = column.name.clone();
+        let mut note = "";
+        if let Some((end, _)) = name.char_indices().nth(SHOWN) {
+            name.truncate(end);
+            name.push_str("...");
+            note = " Its name is cut short here and is too long for a line of syntax, so the line goes by its place and gives it a new name.";
+        }
         // `eprintln!` panics when it cannot write.
         let _ = writeln!(
             std::io::stderr(),
-            "statcraft-run: warning: {path:?}: column {} was read as dates and is a text: its number format is a date or a time, or has an unquoted unit, as in 0 kg. A text does not sort, match or filter as a number. For the numbers (of a date, its serial number), {remedy}",
-            column.name
+            "statcraft-run: warning: {path:?}: column {name} was read as dates and is a text: its number format is a date or a time, or has an unquoted unit, as in 0 kg. A text does not sort, match or filter as a number.{note} For the numbers (of a date, its serial number), {remedy}"
+        );
+    }
+    if found > WARNINGS {
+        let _ = writeln!(
+            std::io::stderr(),
+            "statcraft-run: warning: {path:?}: {} more columns were read as dates and are texts. Run CODEBOOK on that file: it shows each as String.",
+            found - WARNINGS
         );
     }
 }
