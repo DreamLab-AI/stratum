@@ -3,8 +3,9 @@ design-specification
 
 This skill was written for Stratum on 29 December 2026 and is under this
 repository's licence, AGPL-3.0-only. It adapts no other skill and
-carries no program. Its one data file, examples/brand.tokens.json, was
-made up for it.
+carries no program. Its two data files, examples/brand.tokens.json and
+examples/brand.pairs.txt, were made up for it. Three passages were added
+on 30 December 2026: see "Added on 30 December 2026".
 
 Follows its sources
 -------------------
@@ -158,7 +159,7 @@ Differs
   before anyone is asked.
 - The earlier text for the second slot was a list of named looks and
   of designers and periods to imitate. This skill names no look and no
-  designer.
+  designer. (It names four since 30 December 2026: see below.)
 - It is not organised as either was. It has no scale for spacing or
   type, no table of durations, no list of things to avoid, no list of
   tones and no checklist to tick.
@@ -239,11 +240,73 @@ sentence, table, heading, list, figure or example of theirs, is here.
 - No skill is published for the second slot. What its text taught is
   covered by `ui-ux-reference` and, for choosing among directions, by
   `references/direction.md` here; the module's README says which part
-  is where.
+  is where. Since 30 December 2026 that slot is merged into this skill.
+
+Added on 30 December 2026
+-------------------------
+
+The repository's owner decided that what was worth having in two skills
+that are not published goes into skills that are. On that day the owner
+stated that the authors of the earlier texts are colleagues and that the
+work is open source. That is recorded here as the owner's statement. It
+names no author, and it is not a licence for a sentence whose author is
+not recorded, so none was taken: what follows is ideas, in new words.
+
+- `references/direction.md`, "When the candidates come out alike". Three
+  ideas of the second slot described above: treating the brief as
+  another kind of object, taking a direction to one end, and four looks
+  that the catalogue of `ui-ux-reference` lacks. The table of objects
+  and the descriptions of the looks were written here. The four looks
+  are among 27 names listed in the plugin `bencium-impact-designer` of
+
+    https://github.com/bencium/bencium-marketplace
+    commit 00261c116a1daa02c7ade19d9ad2a6820a75913a
+    MIT licence file since 30 August 2026
+
+  whose manifest says it is based on a skill of
+  https://github.com/anthropics/skills (`frontend-design`, first
+  committed 12 November 2025, Apache License 2.0). Named designers and
+  periods to imitate, the other 23 names, and code for one component
+  library were left out.
+- `references/surfaces.md`. The idea of a page for each surface, and the
+  four surfaces, are those of a skill that followed the method of
+
+    https://github.com/nexu-io/open-design
+    commit 5da21e4054f1aa8a1b998c582bb843b0ebf323b2 (5 May 2026)
+    Apache License 2.0
+
+  which has skills for a dashboard, a mobile application, a deck and an
+  email. The division of phone screens by their job also follows it. The
+  decisions listed were written here. Its page templates, device frame,
+  sizes in pixels, limits on words and rules for one look were left out.
+  So were statements about what named email programs do and what the law
+  of two countries requires of a marketing email: the earlier text gave
+  no source for either.
+
+That project's library of descriptions of companies' design systems is
+not carried, and nothing here was taken from it. It can be read at the
+commit above, under design-systems/. Its licence covers the text and not
+the companies' marks, and it credits most of the descriptions to
+https://github.com/VoltAgent/awesome-design-md (MIT) and
+https://github.com/bergside/awesome-design-skills (MIT).
+
+What was run on 30 December 2026: `examples/brand.tokens.json` and the
+file printed in `references/tokens.md` were checked by `stratum-uiux
+tokens` 0.5.0, with no error. The twelve pairs of
+`examples/brand.pairs.txt` were piped to `stratum-uiux contrast`, and
+each ratio is the one `references/gate.md` prints for the same roles; a
+test of the command holds them together. The four looks were searched for
+in the style table. The new passages were compared, as sequences of
+words, with the earlier texts, with the Markdown files under skills/ and
+craft/ of the second repository above at its commit, and with every
+Markdown file of the first at its commit: no run of five words is
+shared but one, "that is not in the".
 
 Not checked
 -----------
 
+- What `references/surfaces.md` lists is judgement. No source on any of
+  the four surfaces was reviewed for it, and no email program was tried.
 - Nothing in this skill was tested with users, and no interface has
   been specified or built by its method.
 - Nothing was rendered. The example's focus indicator, its sizes and

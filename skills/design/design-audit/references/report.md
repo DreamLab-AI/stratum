@@ -78,7 +78,7 @@ Number findings within a level (`B1`, `H1`, `D1`) so that a later run can refer 
 ## Rules for the report
 
 1. The **NOT CHECKED** section is never empty and never left out. An audit from source alone lists every rendered check there.
-2. No claim of conformance, and no score. "No contrast failure was found in the fourteen pairs measured" is a result; "accessible", "meets WCAG" and "8 out of 10" are not.
+2. No claim of conformance, and no score. "No contrast failure was found in the fourteen pairs measured" is a result; "accessible", "meets WCAG" and "8 out of 10" are not. Whether a design is good is another question, and [a critique](critique.md) answers it in words, apart from this report.
 3. No adjective without its fact. If the text is "cramped", give the two sizes; if the hierarchy is "unclear", say which two elements compete and for what.
 4. Separate what a standard requires from what you would do. The first has a criterion; the second says **judgement**.
 5. A change is stated so that someone else can make it without asking: property, old value, new value. If the new value is not in the project's tokens, propose the token; do not introduce a raw value beside the tokens.

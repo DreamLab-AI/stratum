@@ -1,6 +1,6 @@
 ---
 name: design-specification
-description: "Build or restyle an interface to a written design specification: find the brand rules and design tokens a project already has, write the missing ones as a token file in the Design Tokens format, have each open decision agreed by the person who owns it before building, and hold every option to an accessibility gate before it is offered. Covers the case with no specification, where two or three directions are shown on real content and the chosen one is written down. Not a catalogue of styles, not an audit of a finished interface and not a guide to one component library."
+description: "Build or restyle an interface to a written design specification: find the brand rules and design tokens a project already has, write the missing ones as a token file in the Design Tokens format, have each open decision agreed by the person who owns it before building, and hold every option to an accessibility gate before it is offered. Covers the case with no specification, where two or three directions are shown on real content and the chosen one is written down, and the decisions that a dashboard, a phone screen, a deck and an email each need. Not a catalogue of styles, not an audit of a finished interface and not a guide to one component library."
 license: "AGPL-3.0-only (see NOTICE)"
 ---
 # Design specification
@@ -33,8 +33,8 @@ Find out which by reading the project, not by asking first: [where a project kee
 
 ## The work, in order
 
-1. **Read what is given.** List the values in use and the names they go by. Where the project has no token file, write one from what its style sheets and guidelines already say, changing nothing: [`examples/brand.tokens.json`](examples/brand.tokens.json) shows the form, and [tokens](references/tokens.md) the rules of the format.
-2. **List what is open.** Anything the work needs that the specification does not settle: a role with no value, a state with no rule, a component that is not in the library, a theme that was never drawn.
+1. **Read what is given.** List the values in use and the names they go by. Where the project has no token file, write one from what its style sheets and guidelines already say, changing nothing: [`examples/brand.tokens.json`](examples/brand.tokens.json) shows the form, and [tokens](references/tokens.md) the rules of the format and the command that checks them.
+2. **List what is open.** Anything the work needs that the specification does not settle: a role with no value, a state with no rule, a component that is not in the library, a theme that was never drawn. [Surfaces](references/surfaces.md) lists what a dashboard, a screen on a phone, a deck and an email leave open when the specification was written for something else.
 3. **Settle each open point.** [Decisions](references/decisions.md) says which need the owner's yes and which do not, how to show options, and what the record of a decision holds. Where there is no specification at all, [a direction](references/direction.md) comes first.
 4. **Run the gate on every option before showing it,** and again on what was built. [The gate](references/gate.md) ties each kind of token to the WCAG 2.2 criterion that bears on it and says what can be measured without a browser.
 5. **Build from the names.** A component uses a role, never a raw value and never a palette value that has a role. A value the build needs and the specification lacks goes back to step 2; it is not typed in.

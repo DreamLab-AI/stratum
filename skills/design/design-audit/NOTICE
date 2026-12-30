@@ -2,7 +2,8 @@ design-audit
 ============
 
 This skill was written for Stratum on 29 December 2026 and is under this
-repository's licence, AGPL-3.0-only. It adapts no other skill.
+repository's licence, AGPL-3.0-only. It adapts no other skill. One
+reference was added on 30 December 2026: see "The critique".
 
 Follows its sources
 -------------------
@@ -83,6 +84,43 @@ Differs
   severity, the report layout and the source checks were written here.
 - The audit claims no conformance and gives no score.
 
+The critique
+------------
+
+`references/critique.md` was written here on 30 December 2026. The idea
+of judging a finished design under five headings, with evidence for
+each, the weakest repeated part deciding, and a list of what to keep, is
+that of the `critique` skill of
+
+    https://github.com/nexu-io/open-design
+    commit 5da21e4054f1aa8a1b998c582bb843b0ebf323b2 (5 May 2026)
+    Apache License 2.0
+
+which says of itself that it is inspired by the review of
+
+    https://github.com/alchaincyf/huashu-design
+    MIT License, Copyright (c) 2026 alchaincyf, since commit 74a3224 of
+    14 May 2026; before that under a licence of its own for personal use
+
+The skill `open-design` of the project named under "Not taken" followed
+the first of the two. All three were read. The words are new: compared
+as sequences of words with the first and third and with the Markdown
+files of the second's guide and references, the reference shares no run
+of five words with any. Because the second was not under an open licence
+on the day the first was committed, no sentence of either is used.
+
+It differs from them on purpose. They give each heading a figure from 0
+to 10, and `open-design` told the assistant to keep the figures to
+itself and to mend quietly what was weak. Here an answer is a word with
+its evidence, there is no figure and no total, and the person is always
+told. The repository's owner decided on the same day that the good parts
+of that skill go into published ones.
+
+`open-design` also had a catalogue of signs of machine-made design. It
+said it was adapted from https://github.com/pbakaus/impeccable
+(Apache-2.0), named no commit, and leant on a program that is not
+published. It is not carried.
+
 Not taken
 ---------
 
@@ -121,7 +159,9 @@ layout of theirs, is here.
 Not checked
 -----------
 
-- No audit has been run by this method on a real interface.
+- No audit has been run by this method on a real interface, and no
+  critique either. Whether two people give the same answers was not
+  tried.
 - The source checks were run on files made to contain the cases, with
   GNU grep 3.8 and with the ugrep 7.8.4 that a coding harness supplies in
   place of `grep` (started with `--ignore-files --hidden -I`, so it skips

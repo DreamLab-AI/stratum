@@ -37,6 +37,14 @@ stratum-uiux contrast < pairs.txt
 
 The command is that of [`ui-ux-reference`](../../ui-ux-reference/SKILL.md), from version 0.4.0, and it reads the pairs from standard input. Where it is not installed, [`design-audit`](../../design-audit/references/source-checks.md#contrast) carries a script that prints the same columns. Say in the record which computed the pairs.
 
+From version 0.5.0 the command also takes the pairs by name from the token file, so that no colour is copied by hand. Each line of the list is two role names in curly braces and, if wanted, a label:
+
+```sh
+stratum-uiux tokens brand.tokens.json --pairs brand.pairs.txt | stratum-uiux contrast
+```
+
+[`examples/brand.pairs.txt`](../examples/brand.pairs.txt) is the list for the example. The list is still yours to write: the format does not say which colour sits on which, and the command does not guess. A role with no opaque colour comes out as `unchecked` and not as a pass.
+
 - It prints a ratio and three verdicts for each pair, against 4.5:1, 3:1 for large text and 3:1 for what is not text. Read the column that fits the role. A border at 3.67 to 1 fails as text and passes as a border, and a border is all it is for.
 - It reads hexadecimal colours. A token given in another colour space needs its `hex` fallback filled in, and that fallback is then what was measured.
 - It cannot see transparency over an unknown background, a gradient, an image or what a browser finally paints. List such pairs as not computed.
@@ -61,7 +69,7 @@ ratio	text	large	non-text	fg	bg	label
 1.00	FAIL	FAIL	FAIL	#0b5c7a	#0b5c7a	focus.ring beside action.primary-background
 ```
 
-The two border lines fail only in the column for text, which a border is not. The last line is a real failure: on the primary button the indicator would have been the colour of the button. The draft was not shown. The file as published draws the indicator in the darkest ink outside a gap in the page colour, so that the indicator is always seen against the gap, and the gap against the control:
+The two border lines fail only in the column for text, which a border is not. The last line is a real failure: on the primary button the indicator would have been the colour of the button. The draft was not shown. The file as published draws the indicator in the darkest ink outside a gap in the page colour, so that the indicator is always seen against the gap, and the gap against the control. These are three of the twelve pairs that the list above names:
 
 ```text
 ratio	text	large	non-text	fg	bg	label

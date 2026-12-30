@@ -1,6 +1,6 @@
 ---
 name: design-audit
-description: "Audit an existing interface for defects that stop or slow the people using it: contrast, focus and keyboard operation, target size, zoom and reflow, motion, labels and errors, and inconsistent styling. Finds leads in source with commands, measures colour contrast, cites WCAG 2.2 by criterion, and reports what was not checked. Not for choosing a visual direction or generating a design."
+description: "Audit an existing interface for defects that stop or slow the people using it: contrast, focus and keyboard operation, target size, zoom and reflow, motion, labels and errors, and inconsistent styling. Finds leads in source with commands, measures colour contrast, cites WCAG 2.2 by criterion, and reports what was not checked. Also critiques whether a design holds together, in words and with evidence, never as a score. Not for choosing a visual direction or generating a design."
 license: "AGPL-3.0-only (see NOTICE)"
 ---
 # Design audit
@@ -65,6 +65,10 @@ Passes 4 and 5 cannot be done from source, and nothing in passes 1 to 3 stands i
 
 - **Never claim conformance.** The audit reports failures found and what was not checked. It does not say a page meets, passes or conforms to a standard.
 - **Say which findings are judgement.** A preference stated as a rule, or a number with no source, weakens every other finding in the report.
+
+## If asked whether it is any good
+
+That is not an audit, and the answer is judgement. [A critique](references/critique.md) has five questions (use, order, direction, finish, character), an answer in one word with its evidence for each, and the order in which to mend what is weak. It is written up apart from the audit's report and gives no score. Run the audit first: what stops people comes before what looks unfinished.
 
 ## If asked to fix as well
 
