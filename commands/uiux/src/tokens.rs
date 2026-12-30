@@ -324,7 +324,7 @@ pub(crate) struct File<'a> {
 
 /// Parse the text of a token file as JSON with no name given twice.
 pub(crate) fn parse(text: &str) -> Result<Value> {
-    // `serde_json` refuses to go more than 128 levels deep, which bounds
+    // `serde_json` refuses to go 128 or more levels deep, which bounds
     // every walk below.
     let Strict(root) = serde_json::from_str(text).context("not a JSON file this command reads")?;
     ensure!(root.is_object(), "the file is not a JSON object");
@@ -466,6 +466,14 @@ impl<'a> File<'a> {
                     &place,
                     "Format 5.1.1",
                     format!("the name {} holds {{, }} or a full stop", quoted(name)),
+                );
+                reachable = false;
+            }
+            if name.is_empty() {
+                self.errors.add(
+                    path,
+                    "Format 5.1",
+                    "holds a token or a group whose name is empty",
                 );
                 reachable = false;
             }

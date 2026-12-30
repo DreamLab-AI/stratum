@@ -632,6 +632,24 @@ fn a_colour_with_an_error_is_not_paired() {
 }
 
 #[test]
+fn an_empty_name_never_takes_the_place_of_another_token() {
+    // `a` in a group with no name would have the path of the first `a`.
+    let black = r#""a":{"$value":{"colorSpace":"srgb","components":[0,0,0]}}"#;
+    let hidden = r#""":{"a":{"$value":{"colorSpace":"srgb","components":[1,1,1]}}}"#;
+    let white = r#""b":{"$value":{"colorSpace":"srgb","components":[1,1,1]}}"#;
+    for (first, second) in [(black, hidden), (hidden, black)] {
+        let text = format!(r#"{{"$type":"color",{first},{second},{white}}}"#);
+        wrong(&text, "Format 5.1", "whose name is empty");
+        let (code, out, err) = tokens(&text, &["{a} {b}"]);
+        assert_eq!(
+            (code, out.as_str()),
+            (1, "#000000 #ffffff a on b\n"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn pairs_are_read_from_a_list_or_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("t.json"), COLOURS).expect("write");

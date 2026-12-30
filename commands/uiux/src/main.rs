@@ -185,7 +185,7 @@ enum Command {
     /// Exit status: 0 when no error was found; 1 when one was; 2 when a pair
     /// has no two colours, no pair was read from --pairs, the file holds no
     /// token, or it was refused: not a regular file, not JSON, a name given
-    /// twice in one object, over 4 MiB, more than 128 levels deep, a path
+    /// twice in one object, over 4 MiB, 128 or more levels deep, a path
     /// over 512 bytes, or a use of $extends or $ref, which are not read.
     #[command(verbatim_doc_comment)]
     Tokens {
