@@ -25,6 +25,28 @@ cannot judge or cannot write its report: no such directory, no score file in it,
 six numeric scores, or a report that cannot be written. It makes up no score.
 Before version 0.1.2 the first two and the last ended with 1.
 
+Since version 0.1.3, the cases in this table do not pass, and each entry is
+named with the reason.
+
+| Command | What could not be read | Exit |
+|---|---|---|
+| `arxiv-preflight` | any file or directory of the source tree | 1, a warning; 2 if there is an error too |
+| `score-trajectory` | an iteration or its score file | 3 |
+| `validate-inputs` | `inputs/`, `idea.md`, `experimental_log.md` or a figure | 1; 2 if a file is missing too |
+| a command given a directory, without `main.tex` or `paper.tex` in it | any other `.tex` file there, which may be the main file | 2 |
+| `score-delta --worklog` | the worklog | 3 |
+| `worklog` | the worklog or a file given to it | 1 |
+
+An `\input` or `\include` file that is missing or cannot be read is an error (2)
+in `arxiv-preflight`. The other commands that read a paper only warn on standard
+error that its text was not checked, and can still exit with 0. Treat such a run
+as incomplete.
+
+A link to nowhere counts as unreadable, and so does an entry that vanishes after
+the scan has listed it. The search for a main file does not consider links.
+A name that is not there stays absent: `score-delta` then counts no small gains
+and `worklog` starts a new log.
+
 ## Source and licences
 
 The Rust modules and CLI tests adapt DreamLab AI's Agentbox skill tools.

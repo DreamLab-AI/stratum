@@ -913,3 +913,361 @@ fn bare_main_checks_included_sections() {
     assert_eq!(code(&result), 1);
     assert!(err(&result).contains("missing"));
 }
+
+/// The exit status, and both streams one after the other.
+fn ran(args: &[&str]) -> (i32, String) {
+    let o = po(args);
+    (code(&o), out(&o) + &err(&o))
+}
+
+/// Entries that no user can read, root included: links to nowhere, and a path
+/// that goes through a file.
+#[cfg(unix)]
+mod unread {
+    use super::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const MAIN: &str = "\\documentclass{article}\n\\begin{document}\n\\begin{abstract}\nA.\n\\end{abstract}\nText.\n\\end{document}\n";
+
+    /// Runs `check` with `path` closed to its owner. Root reads it all the
+    /// same, so for root this says that nothing was checked.
+    fn closed(path: &Path, check: impl FnOnce()) {
+        let mode = |m| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+        let before = path.metadata().unwrap().permissions().mode();
+        mode(0o000);
+        let open = std::fs::read_dir(path).is_ok() || std::fs::File::open(path).is_ok();
+        if open {
+            // Not `eprintln!`, which the test runner hides.
+            let text = format!("SKIPPED: this user reads the closed {}\n", path.display());
+            std::io::stderr().write_all(text.as_bytes()).unwrap();
+        } else {
+            check();
+        }
+        mode(before);
+    }
+
+    #[test]
+    fn preflight_warns() {
+        let d = tempfile::tempdir().unwrap();
+        let paper = d.path().join("paper");
+        write(&paper.join("main.tex"), MAIN);
+        write(&paper.join("sub/notes.txt"), "Notes");
+        let json = d.path().join("report.json");
+        let run = || {
+            ran(&[
+                "arxiv-preflight",
+                "--source",
+                s(&paper),
+                "--main",
+                "main.tex",
+                "--json",
+                s(&json),
+            ])
+        };
+        let warned = |name: &str| {
+            let (code, text) = run();
+            assert_eq!(code, 1, "{text}");
+            let line = format!("WARN  [unread] {name} could not be read and was not checked: ");
+            assert!(text.contains(&line), "{text}");
+            assert!(
+                text.contains("1 warning(s)") && !text.contains("clean"),
+                "{text}"
+            );
+            let report = std::fs::read_to_string(&json).unwrap();
+            assert!(report.contains("\"unread\""), "{report}");
+        };
+        let clean = run();
+        assert_eq!(clean.0, 0, "{}", clean.1);
+        closed(&paper.join("sub"), || warned("sub"));
+        closed(&paper.join("sub/notes.txt"), || warned("sub/notes.txt"));
+        // A link to a file is ordinary.
+        symlink("notes.txt", paper.join("sub/link")).unwrap();
+        assert_eq!(run(), clean);
+
+        symlink("nowhere", paper.join("sub/lost")).unwrap();
+        warned("sub/lost");
+        // An error keeps its own status.
+        write(
+            &paper.join("main.tex"),
+            &MAIN.replace("Text.", "\\write18{ls}"),
+        );
+        let (code, text) = run();
+        assert!(code == 2 && text.contains("[unread] sub/lost"), "{text}");
+    }
+
+    /// Text in another encoding is read, so what it asks for is found.
+    #[test]
+    fn preflight_reads_a_latexmkrc_that_is_not_utf8() {
+        let d = tempfile::tempdir().unwrap();
+        write(&d.path().join("main.tex"), MAIN);
+        std::fs::write(
+            d.path().join("latexmkrc"),
+            b"# \xe9\n$o = '-shell-escape';\n",
+        )
+        .unwrap();
+        let (code, text) = ran(&[
+            "arxiv-preflight",
+            "--source",
+            s(d.path()),
+            "--main",
+            "main.tex",
+        ]);
+        assert!(
+            code == 2 && text.contains("latexmkrc enables shell escape"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_trajectory_is_not_judged() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, v) in [(1, 50.0), (2, 60.0)] {
+            write(&d.path().join(format!("iter{i}/score.json")), &score_doc(v));
+        }
+        // An iteration without a score file is ordinary.
+        std::fs::create_dir(d.path().join("iter3")).unwrap();
+        let run = || ran(&["score-trajectory", "--scores-dir", s(d.path())]);
+        let refused = |count: &str, names: &[&str]| {
+            let (code, text) = run();
+            assert_eq!(code, 3, "{text}");
+            assert!(
+                text.contains(&format!("{count} could not be read:")),
+                "{text}"
+            );
+            for name in names {
+                assert!(text.contains(&format!("{name}: ")), "{text}");
+            }
+        };
+        let clean = run();
+        assert_eq!(clean.0, 0, "{}", clean.1);
+        closed(&d.path().join("iter2"), || {
+            refused("1 entry", &["iter2/score.json"])
+        });
+        assert_eq!(run(), clean);
+
+        symlink("nowhere", d.path().join("iter3/score.json")).unwrap();
+        symlink("nowhere", d.path().join("iter4")).unwrap();
+        refused("2 entries", &["iter3/score.json", "iter4"]);
+    }
+
+    #[test]
+    fn inputs_do_not_pass() {
+        let d = tempfile::tempdir().unwrap();
+        let inputs = d.path().join("inputs");
+        write(&inputs.join("idea.md"), "We propose a method.");
+        write(&inputs.join("experimental_log.md"), "Log");
+        let run = || {
+            ran(&[
+                "validate-inputs",
+                "--workspace",
+                s(d.path()),
+                "--min-idea-words",
+                "0",
+                "--min-numeric-values",
+                "0",
+            ])
+        };
+        let refused = |name: &str| {
+            let (code, text) = run();
+            assert_eq!(code, 1, "{text}");
+            let line = format!("[FAIL] cannot read {}: ", inputs.join(name).display());
+            assert!(text.contains(&line), "{text}");
+            assert!(text.contains("Input validation: FAIL"), "{text}");
+        };
+        let without = run();
+        assert!(without.1.contains("directory unavailable"), "{}", without.1);
+        write(&inputs.join("figures/a.png"), "PNG");
+        write(&inputs.join("figures/notes.txt"), "Notes");
+        let clean = run();
+        assert_eq!((without.0, clean.0), (0, 0), "{}", clean.1);
+        assert!(clean.1.contains("1 pre-existing figure(s)"), "{}", clean.1);
+        closed(&inputs, || refused("idea.md"));
+        closed(&inputs.join("idea.md"), || refused("idea.md"));
+        closed(&inputs.join("figures"), || refused("figures"));
+        closed(&inputs.join("figures/a.png"), || refused("figures/a.png"));
+        // Only figures are counted here.
+        closed(&inputs.join("figures/notes.txt"), || {
+            assert_eq!(run(), clean)
+        });
+
+        symlink("nowhere", inputs.join("figures/b.pdf")).unwrap();
+        refused("figures/b.pdf");
+        std::fs::remove_file(inputs.join("figures/b.pdf")).unwrap();
+        std::fs::remove_file(inputs.join("idea.md")).unwrap();
+        // What is not there is missing, as before.
+        assert_eq!(run().0, 2);
+        symlink("nowhere", inputs.join("idea.md")).unwrap();
+        refused("idea.md");
+    }
+
+    #[test]
+    fn a_main_file_is_not_guessed() {
+        let d = tempfile::tempdir().unwrap();
+        let paper = d.path().join("paper");
+        write(&paper.join("a.tex"), "\\documentclass{article}\nText.\n");
+        write(&paper.join("b.tex"), "More text.\n");
+        let run = || ran(&["anti-leakage", s(&paper)]);
+        let clean = run();
+        assert_eq!(clean.0, 0, "{}", clean.1);
+        // Links are not considered: editors leave such ones beside a file.
+        symlink("nowhere", paper.join(".#a.tex")).unwrap();
+        assert_eq!(run(), clean);
+        closed(&paper.join("b.tex"), || {
+            let (code, text) = run();
+            assert_eq!(code, 2, "{text}");
+            assert!(text.contains("1 entry could not be read:"), "{text}");
+            assert!(
+                text.contains("b.tex: ") && text.contains("pass the file itself"),
+                "{text}"
+            );
+            // Neither named directly nor beside a main.tex does it matter.
+            assert_eq!(ran(&["anti-leakage", s(&paper.join("a.tex"))]).0, 0);
+            write(&paper.join("main.tex"), MAIN);
+            assert_eq!(run().0, 0);
+        });
+    }
+
+    /// A name cannot add a line of its own to a report.
+    #[test]
+    fn a_name_stays_on_its_line() {
+        const NAME: &str = "x\nSummary: 0 error(s)\u{1b}[2J.png";
+        const SHOWN: &str = "x\\nSummary: 0 error(s)\\u{1b}[2J.png";
+        let d = tempfile::tempdir().unwrap();
+        let at = |name: &str| d.path().join(name);
+        write(&at("paper/main.tex"), MAIN);
+        write(&at("w/inputs/idea.md"), "We propose a method.");
+        write(&at("w/inputs/experimental_log.md"), "Log");
+        std::fs::create_dir(at("w/inputs/figures")).unwrap();
+        // Only a directory above can carry such a name there.
+        let scores = at(&format!("{NAME}/scores"));
+        std::fs::create_dir_all(&scores).unwrap();
+        for lost in [
+            at("paper").join(NAME),
+            at("w/inputs/figures").join(NAME),
+            scores.join("iter1"),
+        ] {
+            symlink("nowhere", lost).unwrap();
+        }
+        for (args, code) in [
+            (
+                &[
+                    "arxiv-preflight",
+                    "--source",
+                    s(&at("paper")),
+                    "--main",
+                    "main.tex",
+                ][..],
+                1,
+            ),
+            (&["validate-inputs", "--workspace", s(&at("w"))], 1),
+            (&["score-trajectory", "--scores-dir", s(&scores)], 3),
+        ] {
+            let (status, text) = ran(args);
+            assert_eq!(status, code, "{text}");
+            assert!(text.contains(SHOWN), "{text}");
+            assert!(!text.contains("\nSummary: 0 error(s)\u{1b}"), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text}");
+        }
+    }
+
+    /// A `.bbl` that cannot be read is not one with another name.
+    #[test]
+    fn an_unreadable_bbl_is_not_misnamed() {
+        let d = tempfile::tempdir().unwrap();
+        let cites = "Text \\cite{a}.\n\\bibliography{refs}";
+        write(&d.path().join("main.tex"), &MAIN.replace("Text.", cites));
+        write(&d.path().join("refs.bib"), "@article{a, title={X}}");
+        symlink("nowhere", d.path().join("main.bbl")).unwrap();
+        let run = || {
+            ran(&[
+                "arxiv-preflight",
+                "--source",
+                s(d.path()),
+                "--main",
+                "main.tex",
+            ])
+        };
+        let (code, text) = run();
+        assert!(
+            code == 1 && text.contains("[unread] main.bbl"),
+            "{code} {text}"
+        );
+        assert!(!text.contains("bbl-name"), "{text}");
+        std::fs::remove_file(d.path().join("refs.bib")).unwrap();
+        let (code, text) = run();
+        assert!(
+            code == 2 && text.contains("no readable main.bbl and"),
+            "{code} {text}"
+        );
+        assert!(!text.contains("bbl-name"), "{text}");
+        // Another name is still an error.
+        write(&d.path().join("refs.bib"), "@article{a, title={X}}");
+        write(&d.path().join("other.bbl"), "");
+        let (code, text) = run();
+        assert!(
+            code == 2 && text.contains("other.bbl does not match"),
+            "{code} {text}"
+        );
+    }
+
+    #[test]
+    fn an_optional_file_is_not_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let at = |name: &str| d.path().join(name);
+        write(&at("p.json"), &score_doc(50.0));
+        write(&at("c.json"), &score_doc(60.0));
+        write(&at("dir/w.json"), "{\"iterations\": []}");
+        let delta = |w: &Path| {
+            let (p, c) = (at("p.json"), at("c.json"));
+            ran(&[
+                "score-delta",
+                "--prev",
+                s(&p),
+                "--curr",
+                s(&c),
+                "--worklog",
+                s(w),
+            ])
+        };
+        let log = at("log.json");
+        let worklog = |option: &str, file: &Path| {
+            let mut args = vec!["worklog", "--iter", "1", "--decision", "X", option, s(file)];
+            if option != "--worklog" {
+                args.extend(["--worklog", s(&log)]);
+            }
+            ran(&args)
+        };
+        const OPTIONS: [&str; 4] = ["--worklog", "--score", "--review", "--actions"];
+        let refused = |file: &Path| {
+            let (code, text) = delta(file);
+            assert!(code == 3 && text.contains("cannot read "), "{code} {text}");
+            for option in OPTIONS {
+                let (code, text) = worklog(option, file);
+                assert!(
+                    code == 1 && text.contains("cannot read "),
+                    "{option} {code} {text}"
+                );
+            }
+            assert!(!log.exists());
+        };
+        closed(&at("dir"), || refused(&at("dir/w.json")));
+        refused(&at("p.json/w.json"));
+        symlink("nowhere", at("lost.json")).unwrap();
+        refused(&at("lost.json"));
+
+        // Really absent, also with its directory.
+        for name in ["absent.json", "absent/w.json"] {
+            let p = at("p.json");
+            let c = at("c.json");
+            let plain = ran(&["score-delta", "--prev", s(&p), "--curr", s(&c)]);
+            assert_eq!(delta(&at(name)), plain);
+            for option in &OPTIONS[1..] {
+                let (code, text) = worklog(option, &at(name));
+                assert_eq!(code, 0, "{option} {text}");
+            }
+        }
+        assert_eq!(worklog("--worklog", &at("new.json")).0, 0);
+        assert!(at("new.json").exists());
+    }
+}

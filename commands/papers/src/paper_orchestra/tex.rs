@@ -19,6 +19,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use thiserror::Error;
 
+use super::unread::Unread;
+
 /// Errors raised while locating or reading LaTeX sources.
 #[derive(Debug, Error)]
 pub enum TexError {
@@ -45,6 +47,15 @@ pub enum TexError {
         dir: PathBuf,
         /// Comma-separated candidate file names.
         candidates: String,
+    },
+    /// A directory holds files that could not be read, one of which may be the
+    /// main file.
+    #[error("cannot choose the main file in {dir}, pass the file itself; {unread}")]
+    Unread {
+        /// Directory searched.
+        dir: PathBuf,
+        /// How many files, and the name and the reason of each.
+        unread: String,
     },
 }
 
@@ -187,7 +198,9 @@ pub fn take_chars(s: &str, n: usize) -> String {
 /// # Errors
 ///
 /// [`TexError::NoMain`] or [`TexError::AmbiguousMain`] when no unique choice
-/// exists, [`TexError::Io`] when the directory cannot be read.
+/// exists, [`TexError::Io`] when the directory cannot be read,
+/// [`TexError::Unread`] when a `.tex` file in it cannot be, because that one may
+/// be the main file. Links are not considered.
 pub fn find_main(dir: &Path) -> Result<PathBuf, TexError> {
     for name in ["main.tex", "paper.tex"] {
         let p = dir.join(name);
@@ -200,15 +213,29 @@ pub fn find_main(dir: &Path) -> Result<PathBuf, TexError> {
         source,
     })?;
     let mut found: Vec<PathBuf> = Vec::new();
-    for entry in rd.flatten() {
+    let mut unread = Unread::default();
+    for entry in rd {
+        let Some(entry) = unread.seen(dir, entry) else {
+            continue;
+        };
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("tex") && !p.is_symlink() && p.is_file() {
-            if let Ok(bytes) = stratum_safe_io::read(&p) {
+        if p.extension().and_then(|e| e.to_str()) == Some("tex")
+            && unread
+                .seen(&p, p.symlink_metadata())
+                .is_some_and(|m| m.is_file())
+        {
+            if let Some(bytes) = unread.seen(&p, stratum_safe_io::read(&p)) {
                 if DOCCLASS_RE.is_match(&String::from_utf8_lossy(&bytes)) {
                     found.push(p);
                 }
             }
         }
+    }
+    if !unread.0.is_empty() {
+        return Err(TexError::Unread {
+            dir: dir.to_path_buf(),
+            unread: unread.to_string(),
+        });
     }
     found.sort();
     match found.len() {

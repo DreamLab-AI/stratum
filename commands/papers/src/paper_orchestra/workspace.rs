@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::unread::{one_line, optional};
+
 /// Directories created by [`init_workspace`], relative to the workspace root.
 pub const WORKSPACE_DIRS: &[&str] = &[
     "inputs",
@@ -300,11 +302,25 @@ pub struct InputsReport {
 ///
 /// Missing directory or files exit 2 (as `check_idea_density.py` did for a
 /// missing file); empty files and blocking checks exit 1; warnings alone exit 0.
+/// What is there and cannot be read, a figure included, is a blocking failure.
 #[must_use]
 pub fn validate_workspace(ws: &Path, opts: DensityOpts) -> InputsReport {
     let inputs = ws.join("inputs");
     let mut checks = Vec::new();
-    if !inputs.is_dir() {
+    let cannot_read = |p: &Path, e: std::io::Error| {
+        Check::new(
+            Level::Fail,
+            one_line(&format!("cannot read {}: {e}", p.display())),
+        )
+    };
+    let found = match optional(&inputs, inputs.metadata()) {
+        Ok(found) => found,
+        Err(e) => {
+            checks.push(cannot_read(&inputs, e));
+            return InputsReport { checks, exit: 1 };
+        }
+    };
+    if !found.is_some_and(|m| m.is_dir()) {
         checks.push(Check::new(
             Level::Fail,
             format!(
@@ -317,19 +333,23 @@ pub fn validate_workspace(ws: &Path, opts: DensityOpts) -> InputsReport {
     let mut texts = Vec::new();
     for name in ["idea.md", "experimental_log.md"] {
         let p = inputs.join(name);
-        if !p.is_file() {
-            checks.push(Check::new(Level::Fail, format!("MISSING: {}", p.display())));
-            continue;
+        match optional(&p, p.metadata()) {
+            Ok(Some(m)) if m.is_file() => {}
+            Ok(_) => {
+                checks.push(Check::new(Level::Fail, format!("MISSING: {}", p.display())));
+                continue;
+            }
+            Err(e) => {
+                checks.push(cannot_read(&p, e));
+                continue;
+            }
         }
         match stratum_safe_io::read(&p) {
             Ok(b) if b.is_empty() => {
                 checks.push(Check::new(Level::Fail, format!("EMPTY: {}", p.display())));
             }
             Ok(b) => texts.push(String::from_utf8_lossy(&b).into_owned()),
-            Err(e) => checks.push(Check::new(
-                Level::Fail,
-                format!("cannot read {}: {e}", p.display()),
-            )),
+            Err(e) => checks.push(cannot_read(&p, e)),
         }
     }
     if checks.iter().any(|c| c.level == Level::Fail) {
@@ -343,25 +363,36 @@ pub fn validate_workspace(ws: &Path, opts: DensityOpts) -> InputsReport {
     checks.extend(structure_checks(idea, log));
     checks.extend(density_checks(idea, log, opts));
     let figs = inputs.join("figures");
-    let n_figs = std::fs::read_dir(&figs)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_lowercase();
-                    [".png", ".pdf", ".jpg", ".jpeg"]
+    match optional(&figs, std::fs::read_dir(&figs)) {
+        Ok(None) => checks.push(Check::new(
+            Level::Pass,
+            "optional inputs/figures/ directory unavailable".to_string(),
+        )),
+        Err(e) => checks.push(cannot_read(&figs, e)),
+        Ok(Some(entries)) => {
+            let mut n = 0;
+            for entry in entries {
+                let read = entry.map_err(|e| (figs.clone(), e)).and_then(|e| {
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    let figure = [".png", ".pdf", ".jpg", ".jpeg"]
                         .iter()
-                        .any(|x| n.ends_with(x))
-                })
-                .count()
-        })
-        .ok();
-    checks.push(Check::new(
-        Level::Pass,
-        match n_figs {
-            Some(n) => format!("{n} pre-existing figure(s) in inputs/figures/"),
-            None => "optional inputs/figures/ directory unavailable".to_string(),
-        },
-    ));
+                        .any(|x| name.ends_with(x));
+                    if figure {
+                        stratum_safe_io::open(e.path()).map_err(|why| (e.path(), why))?;
+                    }
+                    Ok(usize::from(figure))
+                });
+                match read {
+                    Ok(figure) => n += figure,
+                    Err((path, e)) => checks.push(cannot_read(&path, e)),
+                }
+            }
+            checks.push(Check::new(
+                Level::Pass,
+                format!("{n} pre-existing figure(s) in inputs/figures/"),
+            ));
+        }
+    }
     let exit = i32::from(checks.iter().any(|c| c.level == Level::Fail));
     InputsReport { checks, exit }
 }

@@ -32,8 +32,15 @@
 //! and `worklog` exit 3 on an input error: a missing or non-numeric required
 //! score, an unknown severity, a non-integer round. They never default a
 //! missing value. For `score-trajectory` a missing scores directory, one with
-//! no score file and a report that cannot be written are 3 as well, because 1
-//! there means a regression or a plateau.
+//! no score file, one with an iteration that cannot be read and a report that
+//! cannot be written are 3 as well, because 1 there means a regression or a
+//! plateau.
+//!
+//! What a scan finds and cannot read does not pass: a file in a directory that
+//! may not be entered, a link to nowhere, or an entry that has vanished since
+//! the scan listed it. Only a name that is not there counts as absent.
+//! An included file is the exception outside `arxiv-preflight`: it gives a
+//! warning on standard error and leaves the status alone.
 
 #![deny(missing_docs)]
 
@@ -48,6 +55,7 @@ pub mod preflight;
 pub mod reverse_outline;
 pub mod scoring;
 pub mod tex;
+mod unread;
 pub mod verify_refs;
 pub mod worklog;
 pub mod workspace;

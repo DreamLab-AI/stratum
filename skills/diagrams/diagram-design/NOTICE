@@ -134,8 +134,8 @@ In the references:
     a chat service is removed or replaced, and one label is full strength.
   - Where an example and its reference disagreed, type-quadrant (the "do
     first" corner), type-radar (two-word labels), type-line (the legend
-    key) and type-layers (no outline round the stack) now describe the
-    example.
+    key) and type-layers (no outline round the stack, fills that get
+    darker down it) now describe the example.
   - output-spec: the default detail level allows 9 nodes and 12 connectors,
     as the guide does; the source's allows 12 and 16.
   - Lists of examples name only the files carried.

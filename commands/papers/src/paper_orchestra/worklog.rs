@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::json_util::truthy;
 use super::scoring::overall_score_of;
+use super::unread::optional;
 
 /// One iteration entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,14 +179,27 @@ pub fn new_entry(iter: i64, decision: &str, review: Value, score: Value, actions
     }
 }
 
+/// Whether there is something at `path`.
+///
+/// # Errors
+///
+/// A message when that cannot be told, because a directory on the way may not
+/// be entered, or when it is a link to nowhere.
+pub fn is_there(path: &std::path::Path) -> Result<bool, String> {
+    optional(path, path.metadata())
+        .map(|found| found.is_some())
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
 /// Reads an optional JSON file; an absent path or file gives `null`.
 ///
 /// # Errors
 ///
-/// A message when the file exists but is not valid JSON.
+/// A message when the file cannot be read (see [`is_there`]) or is not valid
+/// JSON.
 pub fn load_optional(path: Option<&std::path::Path>) -> Result<Value, String> {
     match path {
-        Some(p) if p.exists() => {
+        Some(p) if is_there(p)? => {
             let t = stratum_safe_io::read_to_string(p)
                 .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
             serde_json::from_str(&t).map_err(|e| format!("invalid JSON in {}: {e}", p.display()))

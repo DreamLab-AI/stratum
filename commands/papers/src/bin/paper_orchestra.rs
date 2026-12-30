@@ -43,6 +43,8 @@ enum Cmd {
         force: bool,
     },
     /// Check the workspace inputs: presence, structure and density. Exit 0 pass, 1 fail, 2 missing.
+    ///
+    /// A file that is there and cannot be read, a figure included, is a failure (exit 1).
     ValidateInputs {
         /// Workspace directory.
         #[arg(long)]
@@ -178,7 +180,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0, conflicts_with = "worklog")]
         consecutive_small: i64,
         /// Derive the streak from this worklog.json: the trailing accepted
-        /// iterations whose gain is below --plateau-threshold (absent file = 0).
+        /// iterations whose gain is below --plateau-threshold (absent file = 0;
+        /// one that cannot be read is an input error).
         #[arg(long)]
         worklog: Option<PathBuf>,
         /// Score at or above which the paper is in the Accept band.
@@ -214,7 +217,8 @@ enum Cmd {
     ///
     /// Each iterN/ directory is read from score.json, or from review.json when
     /// score.json is absent (both carry the score schema); directories with
-    /// neither are skipped. A missing directory, a directory with no score file
+    /// neither are skipped. A missing directory, a directory with no score file,
+    /// an iteration that cannot be read
     /// and a file without numeric axis_scores.AXIS.score are input errors, and
     /// so is a report that cannot be written: each exits 3, never 1.
     ScoreTrajectory {
@@ -262,6 +266,8 @@ enum Cmd {
         halted_because: Option<String>,
     },
     /// Check a LaTeX source tree against arXiv's submission rules. Exit 2 errors, 1 warnings, 0 clean.
+    ///
+    /// An entry of the tree that cannot be read is a warning.
     ArxivPreflight {
         /// Source directory as it will be uploaded.
         #[arg(long)]
@@ -719,7 +725,7 @@ fn run(cmd: Cmd) -> Outcome {
             let (p, c) = (read_score(&prev, true)?, read_score(&curr, true)?);
             let consecutive_small = match worklog_path {
                 None => consecutive_small,
-                Some(w) if !w.exists() => 0,
+                Some(w) if !worklog::is_there(&w).map_err(fail(3))? => 0,
                 Some(w) => {
                     let wl: worklog::Worklog =
                         serde_json::from_value(read_json(&w).map_err(fail(3))?)
@@ -813,7 +819,7 @@ fn run(cmd: Cmd) -> Outcome {
             actions,
             halted_because,
         } => {
-            let mut wl: worklog::Worklog = if path.exists() {
+            let mut wl: worklog::Worklog = if worklog::is_there(&path).map_err(fail(1))? {
                 serde_json::from_value(read_json(&path).map_err(fail(1))?)
                     .map_err(|e| (1, format!("{} is not a worklog: {e}", path.display())))?
             } else {

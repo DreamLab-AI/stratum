@@ -71,7 +71,7 @@ commands = ["stratum-candidates"]
 name = "explainer"
 action = "keep"
 class = "toolchain"
-commands = ["stratum-explainer"]
+commands = ["git", "stratum-explainer"]
 
 [[skill]]
 name = "lazy-fetch"

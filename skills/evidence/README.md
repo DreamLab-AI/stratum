@@ -12,7 +12,7 @@ Checks that a document's sources say what the document claims, two legal researc
 
 **The legal skills support a qualified lawyer and do not replace one.** Every output is a working document for the lawyer responsible. Their references record what was looked up and on which date, and mark what was not verified; the law changes, so each skill tells the reader to look an authority up again at the date of the matter. Nothing here is legal advice, and nobody has checked these references as a whole against the law as it stands after the dates they carry.
 
-Lookups are offline unless the member asks for online mode. `uk-legal` and `eu-ai-act` import the matcher from `citation-audit`, so the three are published together. No signing identity is included: `pdf-signing` uses one the member supplies, and its helper makes a throwaway test identity at run time.
+Lookups are offline unless the member asks for online mode. `uk-legal` imports the quotation matcher from `citation-audit`. `eu-ai-act` does not: it imports the table of names of EU acts. Both import the functions there that fetch a source and save it, so the three are published together. No signing identity is included: `pdf-signing` uses one the member supplies, and its helper makes a throwaway test identity at run time.
 
 **Licence.** `paper-orchestra` retains the MIT notices for DreamLab AI and ar9av. `citation-audit`, `uk-legal` and `eu-ai-act` adapt the MIT-licensed Mike workflows of Open Legal Products and keep that licence and its attributions in their directories. Legislation and judgments are quoted under the Open Government Licence and the Open Justice Licence, as the `uk-legal` `LICENSE` records. `pdf-signing` is `AGPL-3.0-only`, as the repository.
 
