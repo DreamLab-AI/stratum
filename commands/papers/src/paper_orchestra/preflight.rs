@@ -43,6 +43,7 @@ use serde::Serialize;
 
 use super::cite::cite_uses;
 use super::tex::{matching_brace, strip_comment, Paper};
+use super::unread::{one_line, Unread};
 
 /// Default arXiv abstract limit in characters.
 pub const DEFAULT_ABSTRACT_MAX: usize = 1920;
@@ -181,7 +182,9 @@ impl Report {
                 .as_deref()
                 .map(|l| format!(" ({l})"))
                 .unwrap_or_default();
-            s.push_str(&format!("  {tag} [{}] {}{loc}\n", f.check, f.message));
+            let line = one_line(&format!("  {tag} [{}] {}{loc}", f.check, f.message));
+            s.push_str(&line);
+            s.push('\n');
         }
         s.push_str(&format!(
             "Summary: {} error(s), {} warning(s) — {}\n",
@@ -625,7 +628,8 @@ fn graphics_dirs(text: &str, main_dir: &Path) -> Vec<PathBuf> {
 /// # Errors
 ///
 /// A message when the main file or the log cannot be read; everything else is
-/// reported as findings.
+/// reported as findings. An entry of the source tree that cannot be read is
+/// a warning.
 pub fn run(opts: &Options) -> Result<Report, String> {
     let main = if opts.main.is_absolute() {
         opts.main.clone()
@@ -639,6 +643,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         return Err(format!("main file not found: {}", main.display()));
     }
     let paper = Paper::load_main(&main).map_err(|e| e.to_string())?;
+    let mut unread = Unread::default();
     let main_dir = main
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -729,15 +734,15 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         if escapes_source(&bbl, &opts.source) {
             return Err("bibliography output outside source directory".into());
         }
-        let bbl_bytes = stratum_safe_io::read(&bbl).ok();
+        let bbl_bytes = unread.optional(&bbl, stratum_safe_io::read(&bbl));
         if bbl_bytes.is_none() {
             // A .bbl with another stem cannot be picked up.
             let others: Vec<String> = std::fs::read_dir(&main_dir)
                 .into_iter()
                 .flatten()
-                .flatten()
+                .filter_map(|e| unread.seen(&main_dir, e))
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".bbl"))
+                .filter(|n| n.ends_with(".bbl") && *n != bbl_name)
                 .collect();
             if !others.is_empty() {
                 c.add(
@@ -755,7 +760,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                     Severity::Error,
                     "bib-missing",
                     format!(
-                        "no {bbl_name} and these .bib files are missing: {}",
+                        "no readable {bbl_name} and these .bib files are missing: {}",
                         bibs_missing.join(", ")
                     ),
                     None,
@@ -831,7 +836,27 @@ pub fn run(opts: &Options) -> Result<Report, String> {
     }
     let tree: Vec<PathBuf> = walkdir::WalkDir::new(&opts.source)
         .into_iter()
-        .flatten()
+        .filter_map(|e| {
+            let path = match &e {
+                Ok(e) => e.path().to_path_buf(),
+                Err(e) => e.path().unwrap_or(&opts.source).to_path_buf(),
+            };
+            let entry = unread.seen(
+                &path,
+                e.map_err(|e| {
+                    e.into_io_error()
+                        .unwrap_or_else(|| std::io::ErrorKind::Other.into())
+                }),
+            )?;
+            // Each file and each link has to be readable to be uploaded.
+            if unread
+                .seen(&path, path.metadata())
+                .is_some_and(|m| m.is_file())
+            {
+                unread.seen(&path, stratum_safe_io::open(&path));
+            }
+            Some(entry)
+        })
         .filter(|e| e.file_type().is_file())
         .map(walkdir::DirEntry::into_path)
         .collect();
@@ -879,8 +904,10 @@ pub fn run(opts: &Options) -> Result<Report, String> {
             if escapes_source(&config, &opts.source) {
                 return Err(format!("{rc} outside source directory"));
             }
-            if stratum_safe_io::read_to_string(config)
-                .is_ok_and(|t| t.contains("shell-escape") || t.contains("shell_escape"))
+            if unread
+                .optional(&config, stratum_safe_io::read(&config))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .is_some_and(|t| t.contains("shell-escape") || t.contains("shell_escape"))
             {
                 c.add(
                     Severity::Error,
@@ -1214,6 +1241,22 @@ pub fn run(opts: &Options) -> Result<Report, String> {
                 None,
             );
         }
+    }
+
+    for (path, why) in &unread.0 {
+        let path = match path.strip_prefix(&opts.source) {
+            Ok(p) if !p.as_os_str().is_empty() => p,
+            _ => path,
+        };
+        c.add(
+            Severity::Warn,
+            "unread",
+            format!(
+                "{} could not be read and was not checked: {why}",
+                path.display()
+            ),
+            None,
+        );
     }
 
     let mut findings = c.findings;

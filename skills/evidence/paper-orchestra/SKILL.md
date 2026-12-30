@@ -47,6 +47,8 @@ stratum-papers arxiv-preflight --source draft --main main.tex --json preflight.j
 ```
 
 Exit 2 indicates errors and exit 1 indicates warnings. Inspect all findings.
+A file or directory that cannot be read is a warning (`unread`): it was not
+checked. Make it readable or remove it, then run the command again.
 Exit 0 covers only the implemented checks. Verify current venue requirements
 and the rendered document separately. Record which files and checks were
 skipped. Obtain an independent review before describing a draft as reviewed.

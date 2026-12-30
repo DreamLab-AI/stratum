@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::json_util::Ordered;
+use super::unread::{optional, Unread};
 
 /// The six reviewer axes, in rubric order.
 pub const AXES: [&str; 6] = [
@@ -374,14 +375,19 @@ pub const SCORE_FILES: [&str; 2] = ["score.json", "review.json"];
 /// # Errors
 ///
 /// A message when `dir` is not a directory, or when a score file cannot be read,
-/// is not JSON, or lacks a numeric `axis_scores.<axis>.score`.
+/// is not JSON, or lacks a numeric `axis_scores.<axis>.score`, or when an
+/// iteration cannot be read: the trajectory without it may be another one.
 pub fn load_scores(dir: &Path) -> Result<IterScores, String> {
     if !dir.is_dir() {
         return Err(format!("scores-dir not found: {}", dir.display()));
     }
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    for item in rd.flatten() {
+    let mut unread = Unread::default();
+    for item in rd {
+        let Some(item) = unread.seen(dir, item) else {
+            continue;
+        };
         let name = item.file_name().to_string_lossy().into_owned();
         let Some(n) = name.strip_prefix("iter").and_then(|d| {
             (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
@@ -389,17 +395,26 @@ pub fn load_scores(dir: &Path) -> Result<IterScores, String> {
         }) else {
             continue;
         };
-        let Some(file) = item
-            .path()
-            .is_dir()
-            .then(|| {
-                SCORE_FILES
-                    .iter()
-                    .map(|f| item.path().join(f))
-                    .find(|p| p.is_file())
-            })
-            .flatten()
-        else {
+        let iteration = item.path();
+        if !unread
+            .seen(&iteration, iteration.metadata())
+            .is_some_and(|m| m.is_dir())
+        {
+            continue;
+        }
+        let mut file = None;
+        for name in SCORE_FILES {
+            let p = iteration.join(name);
+            match optional(&p, p.metadata()) {
+                Ok(Some(m)) if m.is_file() => file = Some(p),
+                Ok(_) => continue,
+                Err(e) => unread.note(&p, e),
+            }
+            break;
+        }
+        let Some(file) = file else {
+            // No score file, or no directory any more.
+            unread.seen(&iteration, iteration.metadata());
             continue;
         };
         let v = stratum_safe_io::read_to_string(&file)
@@ -410,6 +425,9 @@ pub fn load_scores(dir: &Path) -> Result<IterScores, String> {
             })?;
         check_axes(&v).map_err(|e| format!("{} (iter{n}): {e}", file.display()))?;
         entries.push((n, v));
+    }
+    if !unread.0.is_empty() {
+        return Err(format!("cannot judge the scores, {unread}"));
     }
     entries.sort_by_key(|e| e.0);
     Ok(entries)
