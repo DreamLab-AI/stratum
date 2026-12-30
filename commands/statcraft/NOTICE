@@ -7,9 +7,17 @@ source archive of https://github.com/kobaltgit/StatCraft at revision
 a3ff3dde865faa6f8a32d51a4bebb9075b33bd49 (tag v0.4.3), checks its
 SHA-256 against the value in the Makefile, replaces the workspace
 manifest with one that names the four engine crates and the runner,
-adds a dependency lock and adds the statcraft_run crate. The engine's
-source is not changed. A binary built this way contains the engine
-and must be distributed with the engine's notice, which follows, and
+adds a dependency lock and adds the statcraft_run crate.
+
+The engine is built with a changed manifest. One line of
+crates/statcraft_io/Cargo.toml, which asks for calamine 0.37, asks for
+calamine 0.41 here, because a crafted workbook could stop the program
+or exhaust its memory in 0.37 (RUSTSEC-2026-0436 and
+RUSTSEC-2026-0628). No Rust source of the engine is changed. The change
+was made on 29 December 2026, is not StatCraft's, and has not been
+reviewed by its authors. README.md lists what reads differently.
+
+A binary built this way contains the engine and must be distributed with the engine's notice, which follows, and
 with LICENSE-MIT and LICENSE-APACHE from this directory (copies of the
 engine's):
 
@@ -30,8 +38,8 @@ several procedures parsed the rounded display form of a value. That
 fix was written for Agentbox and merged into StatCraft as commit
 cf1725d56ad53c3b264fa08f67376dc86dea6bb2 (pull request 5, 20 November
 2026). Agentbox and the project Stratum was built for carried it as a
-patch over 0.4.2; this directory pins the release that contains it and
-carries no patch.
+patch over 0.4.2; this directory pins the release that contains it, so
+that patch is gone.
 
 The build links the engine's Rust dependencies from crates.io as
 pinned in Cargo.lock; each is under its own licence. The engine's
@@ -52,4 +60,5 @@ from the pinned archive: the workspace's tests (497 passed),
 including the runner's two; a release build; the skill's example. Not built by this
 repository's CI. On 29 December 2026 five packages in Cargo.lock (serde
 and its two parts, serde_json, pin-project-lite) moved to compatible
-releases, and the workspace's tests passed again (498).
+releases, and the workspace's tests passed again (498). Later that day,
+with calamine 0.41.0 and seven new tests of workbooks, 505 passed.

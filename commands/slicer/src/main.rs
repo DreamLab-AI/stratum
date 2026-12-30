@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -199,12 +200,17 @@ fn slice(
         "--export-3mf",
         "model.gcode.3mf",
     ])?;
-    let mut archive = zip::ZipArchive::new(fs::File::open(folder.join("model.gcode.3mf"))?)?;
+    check_plates(fs::File::open(folder.join("model.gcode.3mf"))?, &folder)
+}
+
+/// Every plate in the archive is byte for byte the G-code file beside it, and there is one.
+fn check_plates(archive: impl Read + Seek, folder: &Path) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(archive)?;
     let mut plates = 0;
     for i in 0..archive.len() {
         let file = archive.by_index(i)?;
-        let Some(leaf) = file
-            .name()
+        let name = file.name()?;
+        let Some(leaf) = name
             .strip_prefix("Metadata/plate_")
             .and_then(|n| n.strip_suffix(".gcode"))
         else {
@@ -216,7 +222,6 @@ fn slice(
             file.size() > 0 && raw.metadata()?.len() == file.size(),
             "empty or inconsistent plate {number}"
         );
-        use std::io::{BufReader, Read};
         let mut stream = BufReader::new(fs::File::open(raw)?);
         let mut compressed = file;
         let mut a = [0; 65536];
@@ -237,3 +242,61 @@ fn slice(
     Ok(())
 }
 mod profiles;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    /// An archive in memory, deflated as OrcaSlicer's is.
+    fn archive(entries: &[(&str, &[u8])]) -> Cursor<Vec<u8>> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    #[test]
+    fn plates_are_compared_with_the_files_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        // Longer than one read of the comparison.
+        let long = "G1 X10 Y10 E0.5\n".repeat(20_000);
+        fs::write(folder.join("plate_1.gcode"), &long).unwrap();
+        fs::write(folder.join("plate_12.gcode"), "G28\n").unwrap();
+        let model: (&str, &[u8]) = ("3D/3dmodel.model", b"<model/>");
+        let one: (&str, &[u8]) = ("Metadata/plate_1.gcode", long.as_bytes());
+        let md5: (&str, &[u8]) = ("Metadata/plate_1.gcode.md5", b"0");
+        let twelve: (&str, &[u8]) = ("Metadata/plate_12.gcode", b"G28\n");
+        check_plates(archive(&[model, one, md5, twelve]), folder).unwrap();
+
+        let refused = |archive: Cursor<Vec<u8>>, why: &str| {
+            let error = format!("{:#}", check_plates(archive, folder).unwrap_err());
+            assert!(error.contains(why), "{error}");
+        };
+        refused(archive(&[model, md5]), "no sliced plates");
+        let mut changed = long.clone().into_bytes();
+        *changed.last_mut().unwrap() = b' ';
+        let changed = [("Metadata/plate_1.gcode", &changed[..])];
+        refused(archive(&changed), "mismatched G-code for plate 1");
+        let short = [one, ("Metadata/plate_12.gcode", &b"G28"[..])];
+        refused(archive(&short), "inconsistent plate 12");
+        refused(archive(&[("Metadata/plate_1.gcode", b"")]), "empty");
+        // So is an empty plate beside an empty file, though the two are equal.
+        fs::write(folder.join("plate_3.gcode"), "").unwrap();
+        refused(archive(&[("Metadata/plate_3.gcode", b"")]), "empty");
+        refused(archive(&[("Metadata/plate_2.gcode", b"G28\n")]), "");
+        refused(
+            archive(&[("Metadata/plate_x.gcode", b"G28\n")]),
+            "invalid digit",
+        );
+        // A byte changed in the compressed data does not pass.
+        let mut damaged = archive(&[one]).into_inner();
+        damaged[80] ^= 0xff;
+        refused(Cursor::new(damaged), "");
+    }
+}

@@ -16,3 +16,8 @@ statcraft_syntax = { path = "../statcraft_syntax" }
 serde_json = "1.0"
 # The O_NONBLOCK constant only.
 libc = "0.2"
+
+# The tests build workbooks. Both are in the engine's tree already, through calamine.
+[dev-dependencies]
+cfb = "0.17"
+zip = { version = "9", default-features = false, features = ["deflate"] }
