@@ -1,4 +1,4 @@
-stratum-uiux 0.4.0
+stratum-uiux 0.5.0
 First-party Stratum command, AGPL-3.0-only, written for this repository
 in December 2026. Source-only. It embeds third-party data under the MIT
 licence, and its `design-system` subcommand is a port of a third-party
@@ -6,7 +6,8 @@ program under the same licence: see "The design-system generator". The
 rows of one table follow two further publishers' guidelines: see "The
 React performance table". Its `contrast` subcommand, added in version
 0.4.0, is first-party and reads none of the data: see "The contrast
-calculator".
+calculator". So is `tokens`, added in version 0.5.0: see "The token file
+reader".
 
 The data
 --------
@@ -533,6 +534,39 @@ keywords "apple, vision-pro"; for Review Platform and Testimonial &
 Social Proof Widget it is "Bento Box Grid", whose row says
 "Apple-style" twice. The output states that it is a suggestion from a
 general catalogue. It is not those companies' guidance.
+
+The token file reader
+---------------------
+
+`stratum-uiux tokens`, added in version 0.5.0 on 30 December 2026, was
+written here and follows no other program. The rules it checks are those
+of two documents, read as fetched on 30 December 2026:
+
+    Design Tokens Format Module 2025.10 and Design Tokens Color Module
+    2025.10, Final Community Group Reports, 28 October 2025
+    https://www.designtokens.org/TR/2025.10/format/
+    https://www.designtokens.org/TR/2025.10/color/
+    Published by the Design Tokens Community Group under the W3C
+    Community Final Specification Agreement. Not W3C Standards and not
+    on the W3C Standards Track, by their own status sections.
+
+The names of the types, of their parts, of the font weights, of the line
+styles and of the colour spaces, and the ranges, are theirs, because a
+reader of the format needs them. No sentence of either is here. That a
+colour component written `none` is rendered as 0 is CSS Color Module
+Level 4's rule, to which the Color Module points.
+
+The JSON examples printed in the two documents, with their comments taken
+out, were run through the command by hand on 30 December 2026. No example
+was refused or faulted but for: a use of `$extends` or `$ref`, which are
+not read; a reference to a token that the example does not show; the
+example without a type in section 6.6.1; the circle of section 7.2.3; the
+example of section 7.5.2, which is not made of tokens; and two with no
+token in them.
+
+The Design Tokens Community Group and W3C are named to identify the
+documents. Neither is affiliated with this project or has reviewed this
+command.
 
 The contrast calculator
 -----------------------

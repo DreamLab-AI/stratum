@@ -1,0 +1,15 @@
+; The pairs of brand.tokens.json, by role. Foreground, background, label.
+; Text on each surface it may sit on: the column `text`.
+{role.text.default} {role.surface.page}
+{role.text.default} {role.surface.raised}
+{role.text.muted} {role.surface.page}
+{role.text.muted} {role.surface.raised}
+{role.text.error} {role.surface.page}
+{role.text.error} {role.surface.raised}
+{role.action.primary-text} {role.action.primary-background}
+; Edges and the focus indicator beside what they touch: the column `non-text`.
+{role.border.control} {role.surface.page} role.border.control beside role.surface.page
+{role.border.control} {role.surface.raised} role.border.control beside role.surface.raised
+{role.focus.ring} {role.focus.gap} role.focus.ring beside role.focus.gap
+{role.focus.gap} {role.action.primary-background} role.focus.gap beside role.action.primary-background
+{role.focus.ring} {role.surface.raised} role.focus.ring beside role.surface.raised

@@ -1,6 +1,6 @@
 # stratum-uiux
 
-One command for the [`ui-ux-reference` skill](../../skills/design/README.md), and since version 0.4.0 the contrast calculator of the `design-audit` skill beside it. It searches interface design reference tables that are compiled into it, `design-system` combines rows of them into one recommendation for a product, and `contrast` computes the WCAG 2.2 contrast ratio of pairs of colours. It reads no file, starts no program and makes no network request; `contrast` reads standard input when it is given no pair as an argument. It writes to standard output and standard error only, unless `design-system` is given `--output-dir`: then it also writes one or two Markdown files under the folder named.
+One command for the [`ui-ux-reference` skill](../../skills/design/README.md), and since version 0.4.0 the contrast calculator of the `design-audit` skill beside it. It searches interface design reference tables that are compiled into it, `design-system` combines rows of them into one recommendation for a product, `contrast` computes the WCAG 2.2 contrast ratio of pairs of colours, and since version 0.5.0 `tokens` checks a design token file and prints the colour pairs of its roles. It starts no program and makes no network request. `tokens` reads the one or two files it is given, and no other subcommand opens a file to read it; `contrast` reads standard input when it is given no pair as an argument. It writes to standard output and standard error only, unless `design-system` is given `--output-dir`: then it also writes one or two Markdown files under the folder named.
 
 ```sh
 cargo test --locked
@@ -9,6 +9,7 @@ stratum-uiux list
 stratum-uiux search "beauty spa wellness" --domain product
 stratum-uiux design-system "veterinary clinic appointments" -p "Harbour Vets"
 stratum-uiux contrast '#5f6b7a #ffffff muted caption'
+stratum-uiux tokens brand.tokens.json
 ```
 
 Put the install directory's `bin` folder on PATH. The executable is complete by itself: the tables are inside it.
@@ -156,6 +157,37 @@ In the table each is written as `\u{...}` with its code point in hexadecimal, so
 Every `--json` report of this command is printed through the same function since version 0.4.0, so the query that `search --json` gives back, and the names in a `design-system --json` report, are escaped in the same way. No table holds such a character at the pinned commit, so no report made from the tables alone has changed.
 
 **The awk script it replaces.** The `design-audit` skill has computed this with [`contrast.awk`](../../skills/design/design-audit/scripts/contrast.awk), and still carries the script for a workspace without this command. The format, the columns, the words and the exit statuses 0 and 2 are that script's. On the 362 pair lines of [`tests/golden/contrast.pairs.txt`](tests/golden/contrast.pairs.txt) the output is byte for byte what the script prints under mawk 1.3.4 and under gawk 5.4.1, which a test checks against a kept copy; [NOTICE](NOTICE) has that comparison, a larger one made by hand, and the five things that differ on purpose: the escaping above, the limits, the remark on standard error, pairs as arguments with the JSON report, and a guard on the cut ratio that no compared pair needed.
+
+## Token files
+
+```sh
+stratum-uiux tokens brand.tokens.json
+stratum-uiux tokens brand.tokens.json '{role.text.default} {role.surface.page}'
+stratum-uiux tokens brand.tokens.json --pairs brand.pairs.txt | stratum-uiux contrast
+```
+
+`tokens` reads a file in the format of the Design Tokens Format Module 2025.10 and its Color Module, two reports of a W3C Community Group of 28 October 2025 that are not W3C standards. It follows every reference, gives every token its type, and holds every value to that type. It uses none of the tables.
+
+**Output.** With no pair, a table of the tokens, tab separated: token, type, value, and the token it refers to. A value is that at the end of the references, a colour as `#rrggbb`, and is cut to 80 characters. Errors, notes and a last line with the counts go to standard error, each with the section it rests on:
+
+```text
+error: size.gap: $value.unit: not px or rem [Format 8.2]
+```
+
+`--json` prints the tokens, the errors and the notes as one report. A value is given in full at the token that holds it; a token that refers to it has `null` there and the holder's name under `value_from`. At most 1,000 errors and 1,000 notes are kept, and all are counted.
+
+**An error** is something the two documents forbid: a name that begins with `$` or holds `{`, `}` or a full stop; a token with no type of its own, of its target or of a group around it; a type that is not one of the thirteen; an object that is a token and a group at once; a reference that is malformed, leads nowhere, leads to a group, to a token of another type, or round in a circle; a colour with an unknown space, a component out of range or a `hex` that is not six digits; a `dimension` in anything but `px` or `rem`, a `duration` in anything but `ms` or `s`; a composite value that lacks a part or has one too many. **A note** is something they allow and a reader may want to know: two names that differ only in case, a property they do not define, a `hex` that is not the value of the sRGB components beside it, an object with a type and no value.
+
+**Pairs.** The format has no field that says which colour sits on which, and the command does not guess. It prints the pairs it is given, as arguments or in the file named with `--pairs`, one to a line: `{FOREGROUND} {BACKGROUND} [LABEL...]`. Each name is in curly braces, as a reference is written in the token file, because a name may hold a space. Blank lines and lines that begin with a semicolon are skipped, and a line that is not a pair is refused. The output is what `contrast` reads. Without a label the line is labelled `FOREGROUND on BACKGROUND`.
+
+- A colour in `srgb` is given by its components, each rounded to 8 bits. A colour in another space is given by its `hex` fallback, with a note, and it is then the fallback that is measured. No colour space is converted here.
+- A side with no opaque colour (a token that is missing, has an error or is not a colour; an alpha below 1; another space with no `hex`) is printed as the word `uncomputed` and the reason follows the label. `contrast` reports such a line as unchecked and exits 2, so a pair is not lost in the pipe. A pipe shows only the last command's exit status unless the shell is told otherwise (`set -o pipefail`), so check the token file by itself as well.
+
+**Not read: `$extends` and `$ref`.** The format also lets a group copy another (`$extends`) and a reference be a JSON Pointer (`$ref`), and it requires tools to support the second. This command supports neither and is not a conforming tool of that format. A file that uses either is refused whole, with status 2 and the place of the first use, because a check that skipped them would report tokens as missing that are there and pass values it had not seen. The Resolver Module, for files with several themes, is not read either: check each theme's file by itself.
+
+**Exit status.** 0 when no error was found. 1 when one was. 2 when a pair has no two colours, `--pairs` held no pair, or the file held no token; and when something was refused. **Refused, with nothing on standard output:** a name that is not a regular file (a pipe is not waited for), text that is not UTF-8 or not JSON, a name given twice in one object, a token file over 4 MiB, a list of pairs over 1 MiB or 10,000 pairs, objects more than 128 levels deep, a token's path over 512 bytes, `$extends`, `$ref`, and a line that is not a pair.
+
+A clean result says that the file keeps to the rules above. It does not say that the values are good ones, that every tool will read the file, or that the interface uses the tokens.
 
 ## The data
 

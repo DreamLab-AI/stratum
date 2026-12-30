@@ -203,7 +203,7 @@ pub(crate) fn read(text: &str) -> Result<Vec<Pair<'_>>> {
 /// Text from the input, safe to print in a table: each character that
 /// [`is_unprintable`] is written as `\u{...}`, and the rest as it is.
 /// The awk script prints all of them as given.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if is_unprintable(c) {
