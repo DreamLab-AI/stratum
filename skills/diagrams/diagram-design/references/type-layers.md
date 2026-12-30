@@ -10,7 +10,7 @@
   2. **Layer name** slightly right of center-left — sans 14–16px 600.
   3. **Sublabel / note** on the far right — mono 9–10px muted.
 - Hairlines: 1px `rule` (`rgba(45,49,66,0.12)`) between layers and along the top and bottom of the stack. No outline round the stack and none at its sides: only the focal layer has a stroke of its own. The hairline is faint by design, so the index tags and names must carry the order.
-- Fills: either alternating subtle shades (paper / paper-2) OR all paper with hairline dividers. Pick one and hold it.
+- Fills: either neutral shades that get darker down the stack (white, then `paper`, then `paper-2`, as in the example; two neighbours may share one) OR all `paper`. Pick one and hold it. The hairlines stay in both, and the focal layer has its tint instead.
 - Direction indicator on the LEFT margin (outside the stack): small up/down arrow + mono label (`abstraction ↑`, `packets ↓`).
 - Accent on **one** focal layer (stroke + subtle tint fill) — the bottleneck, the pay-rent layer, the one under discussion.
 
