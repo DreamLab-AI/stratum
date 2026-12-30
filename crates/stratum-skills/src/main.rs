@@ -582,6 +582,12 @@ fn run_build(args: &BuildArgs) -> Result<()> {
         for (name, why) in &report.failed {
             writeln!(stderr, "skipped {name}: {why}")?;
         }
+        for (name, target) in &report.unfilled {
+            writeln!(
+                stderr,
+                "merged {name}: into {target}, an overlay slot that nothing fills, so the store has neither"
+            )?;
+        }
     }
     let rewrites: usize = report.carried.iter().map(|c| c.2).sum();
     let mut stdout = io::stdout().lock();
