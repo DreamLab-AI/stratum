@@ -15,7 +15,8 @@
 //!   cue) or `needs evidence`, with file, line and sentence.
 //!
 //! Exit codes: 0 clean, 1 something needs evidence, 2 an error (unreadable
-//! input, or in ledger mode an unknown or superseded id).
+//! input, an included file that was not read, or in ledger mode an unknown or
+//! superseded id).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;

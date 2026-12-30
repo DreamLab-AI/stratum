@@ -13,13 +13,14 @@
 //! [`Paper::raw_text`] for gates that must see comments (anti-leakage and
 //! shell-escape hints: arXiv publishes comments verbatim).
 
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 use thiserror::Error;
 
-use super::unread::Unread;
+use super::unread::{one_line, Unread};
 
 /// Errors raised while locating or reading LaTeX sources.
 #[derive(Debug, Error)]
@@ -84,6 +85,67 @@ pub struct IncludeRef {
     pub number: usize,
 }
 
+/// Why the text of an `\input`/`\include` was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skip {
+    /// Nothing in the paper's directory has that name.
+    NotFound,
+    /// The entry is there and cannot be read, with the reason.
+    Unreadable(String),
+    /// The name holds a macro or a macro's argument, so it names no file here.
+    Macro,
+    /// Includes are nested more deeply than this program follows.
+    TooDeep,
+    /// The file is outside the main file's directory, where nothing is read.
+    Outside,
+    /// The file includes itself. Its text was read the first time.
+    Cycle,
+    /// The file comes with TeX and is no part of the paper.
+    Distribution,
+}
+
+/// Files of a TeX distribution that papers ask for with `\input{...}`.
+const DISTRIBUTION: [&str; 3] = ["glyphtounicode", "epsf", "pstricks"];
+
+/// An `\input`/`\include` that was not followed. It displays as its place, its
+/// name and the reason, on one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The argument, or the path of a file that was found and not read.
+    pub name: String,
+    /// `file:line` of the command.
+    pub at: String,
+    /// The reason.
+    pub why: Skip,
+}
+
+impl Skipped {
+    /// Whether text that belongs to the paper went unchecked, so that no gate
+    /// may pass. A file outside the paper's directory is refused by design and
+    /// only warned about. A cycle or a file of TeX leaves out no text of the paper.
+    #[must_use]
+    pub fn is_gap(&self) -> bool {
+        !matches!(self.why, Skip::Outside | Skip::Cycle | Skip::Distribution)
+    }
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = match &self.why {
+            Skip::NotFound => "there is no such file",
+            Skip::Unreadable(why) => &format!("it cannot be read: {why}"),
+            Skip::Macro => "its name is made by a macro, which is not followed",
+            Skip::TooDeep => "it is nested too deeply to be followed",
+            Skip::Outside => "it is outside the paper's directory, where nothing is read",
+            Skip::Cycle => "it includes itself",
+            Skip::Distribution => {
+                "it is not in the paper and is taken for the file of that name in TeX"
+            }
+        };
+        f.write_str(&one_line(&format!("{}: `{}`: {why}", self.at, self.name)))
+    }
+}
+
 /// A LaTeX paper flattened across its `\input`/`\include` tree.
 #[derive(Debug, Clone)]
 pub struct Paper {
@@ -93,9 +155,9 @@ pub struct Paper {
     pub files: Vec<PathBuf>,
     /// Expanded lines in reading order.
     pub lines: Vec<SrcLine>,
-    /// `\input`/`\include` targets that could not be found (or were refused:
-    /// absolute paths and paths leaving the main file's directory are never read).
-    pub missing: Vec<String>,
+    /// `\input`/`\include` commands that were not followed. Absolute paths and
+    /// paths leaving the main file's directory are never read.
+    pub missing: Vec<Skipped>,
     /// Every include command met, resolved or not.
     pub includes: Vec<IncludeRef>,
     text: String,
@@ -245,19 +307,39 @@ pub fn find_main(dir: &Path) -> Result<PathBuf, TexError> {
             dir: dir.to_path_buf(),
             candidates: found
                 .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                .filter_map(|p| p.file_name())
+                .map(|n| one_line(&n.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(", "),
         }),
     }
 }
 
-fn resolve_include(name: &str, main_dir: &Path, cur_dir: &Path) -> Option<PathBuf> {
-    let name = name.trim();
-    if name.is_empty() || Path::new(name).is_absolute() || name.starts_with('~') {
-        return None;
+/// Whether `path`, which starts with `main_dir`, leaves `root` by its name alone.
+fn leaves(root: &Path, main_dir: &Path, path: &Path) -> bool {
+    let mut at = root.to_path_buf();
+    for part in path.strip_prefix(main_dir).unwrap_or(path).components() {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            part => at.push(part),
+        }
     }
-    let root = main_dir.canonicalize().ok()?;
+    !at.starts_with(root)
+}
+
+fn resolve_include(name: &str, main_dir: &Path, cur_dir: &Path) -> Result<PathBuf, Skip> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Skip::NotFound);
+    }
+    if Path::new(name).is_absolute() || name.starts_with('~') {
+        return Err(Skip::Outside);
+    }
+    let unreadable = |e: std::io::Error| Skip::Unreadable(e.to_string());
+    let root = main_dir.canonicalize().map_err(unreadable)?;
+    let (mut unread, mut outside, mut absent) = (None, false, false);
     for base in [main_dir, cur_dir] {
         let with_ext = if name.ends_with(".tex") {
             name.to_string()
@@ -266,13 +348,37 @@ fn resolve_include(name: &str, main_dir: &Path, cur_dir: &Path) -> Option<PathBu
         };
         for cand in [with_ext.as_str(), name] {
             let p = base.join(cand);
-            // Never read outside the main file's directory (untrusted sources).
-            if p.is_file() && p.canonicalize().is_ok_and(|c| c.starts_with(&root)) {
-                return Some(p);
+            match p.canonicalize().and_then(|c| Ok((c, p.metadata()?))) {
+                // Never read outside the main file's directory (untrusted sources).
+                Ok((c, _)) if !c.starts_with(&root) => outside = true,
+                Ok((_, m)) if m.is_file() => return Ok(p),
+                // `\input{results}` beside a directory `results` asks for a file.
+                Ok((_, m)) if m.is_dir() && cand != with_ext => absent = true,
+                Err(_) if leaves(&root, main_dir, &p) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => {
+                    absent = true;
+                }
+                Ok(_) => {
+                    unread.get_or_insert(Skip::Unreadable("not a regular file".into()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    unread.get_or_insert(Skip::Unreadable("a link to nowhere".into()));
+                }
+                Err(e) => {
+                    unread.get_or_insert(unreadable(e));
+                }
             }
         }
     }
-    None
+    Err(match unread {
+        Some(why) => why,
+        None if outside || !absent => Skip::Outside,
+        None if name.contains(['\\', '#']) => Skip::Macro,
+        None if DISTRIBUTION.contains(&name.strip_suffix(".tex").unwrap_or(name)) => {
+            Skip::Distribution
+        }
+        None => Skip::NotFound,
+    })
 }
 
 impl Paper {
@@ -313,7 +419,7 @@ impl Paper {
             starts: Vec::new(),
         };
         let mut stack: Vec<PathBuf> = Vec::new();
-        paper.expand(main, &main_dir, &mut stack, true)?;
+        paper.expand(main, &main_dir, &mut stack, None)?;
         paper.finish();
         Ok(paper)
     }
@@ -348,24 +454,26 @@ impl Paper {
         file: &Path,
         main_dir: &Path,
         stack: &mut Vec<PathBuf>,
-        is_main: bool,
+        from: Option<(usize, usize)>,
     ) -> Result<(), TexError> {
         let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        if stack.contains(&canon) || stack.len() >= MAX_DEPTH {
-            self.missing
-                .push(format!("{} (include cycle or depth limit)", file.display()));
+        let cycle = stack.contains(&canon);
+        if cycle || stack.len() >= MAX_DEPTH {
+            let why = if cycle { Skip::Cycle } else { Skip::TooDeep };
+            self.skip(file.display().to_string(), from, why);
             return Ok(());
         }
         let bytes = match stratum_safe_io::read(file) {
             Ok(b) => b,
-            Err(source) if is_main => {
+            Err(source) if from.is_none() => {
                 return Err(TexError::Io {
                     path: file.to_path_buf(),
                     source,
                 })
             }
-            Err(_) => {
-                self.missing.push(file.display().to_string());
+            Err(why) => {
+                let why = Skip::Unreadable(why.to_string());
+                self.skip(file.display().to_string(), from, why);
                 return Ok(());
             }
         };
@@ -412,8 +520,8 @@ impl Paper {
                     number,
                 });
                 match resolve_include(name, main_dir, &cur_dir) {
-                    Some(p) => {
-                        self.expand(&p, main_dir, stack, false)?;
+                    Ok(p) => {
+                        self.expand(&p, main_dir, stack, Some((idx, number)))?;
                         // An included file ends a paragraph for outlining purposes.
                         self.lines.push(SrcLine {
                             file: idx,
@@ -422,7 +530,7 @@ impl Paper {
                             code: String::new(),
                         });
                     }
-                    None => self.missing.push(name.trim().to_string()),
+                    Err(why) => self.skip(name.trim().to_string(), Some((idx, number)), why),
                 }
             }
             self.lines.push(SrcLine {
@@ -434,6 +542,11 @@ impl Paper {
         }
         stack.pop();
         Ok(())
+    }
+
+    fn skip(&mut self, name: String, from: Option<(usize, usize)>, why: Skip) {
+        let at = from.map_or_else(String::new, |(file, line)| self.display_loc(file, line));
+        self.missing.push(Skipped { name, at, why });
     }
 
     fn finish(&mut self) {
@@ -546,8 +659,19 @@ mod tests {
         std::fs::write(d.path().join("main.tex"), "\\input{nope}\n\\input{loop}\n").unwrap();
         std::fs::write(d.path().join("loop.tex"), "\\input{loop}\nx\n").unwrap();
         let p = Paper::load(&d.path().join("main.tex")).unwrap();
-        assert!(p.missing.iter().any(|m| m == "nope"));
-        assert!(p.missing.iter().any(|m| m.contains("cycle")));
+        let why: Vec<_> = p.missing.iter().map(|m| (&*m.at, &m.why)).collect();
+        assert_eq!(
+            why,
+            [
+                ("main.tex:1", &Skip::NotFound),
+                ("loop.tex:1", &Skip::Cycle)
+            ]
+        );
+        assert_eq!(
+            p.missing[0].to_string(),
+            "main.tex:1: `nope`: there is no such file"
+        );
+        assert!(p.missing[0].is_gap() && !p.missing[1].is_gap());
     }
 
     #[test]
@@ -564,7 +688,58 @@ mod tests {
         let p = Paper::load(&d.path().join("src")).unwrap();
         assert!(!p.text().contains("SECRET"));
         assert_eq!(p.missing.len(), 2);
+        assert!(p.missing.iter().all(|m| m.why == Skip::Outside));
         assert_eq!(p.includes.len(), 2);
+    }
+
+    #[test]
+    fn an_include_that_is_not_followed_has_its_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        std::fs::create_dir_all(src.join("results")).unwrap();
+        std::fs::create_dir_all(src.join("odd.tex")).unwrap();
+        std::fs::create_dir_all(src.join("sec")).unwrap();
+        std::fs::write(d.path().join("shared.tex"), "x\n").unwrap();
+        let why = |file: &str, name: &str| {
+            let dir = src.join(file);
+            resolve_include(name, &src, dir.parent().unwrap()).unwrap_err()
+        };
+        for name in ["gone", "sec/gone.tex", "results", "", "../src/gone"] {
+            assert_eq!(why("main.tex", name), Skip::NotFound, "{name}");
+        }
+        for name in ["../shared", "../gone", "sec/../../gone", "/gone", "~/gone"] {
+            assert_eq!(why("main.tex", name), Skip::Outside, "{name}");
+        }
+        // From a section, `../gone` could be beside the main file.
+        assert_eq!(why("sec/a.tex", "../gone"), Skip::NotFound);
+        assert_eq!(why("sec/a.tex", "../shared"), Skip::Outside);
+        for name in ["sec/#1", "\\jobname-a"] {
+            assert_eq!(why("main.tex", name), Skip::Macro, "{name}");
+        }
+        assert!(matches!(why("main.tex", "odd"), Skip::Unreadable(_)));
+    }
+
+    #[test]
+    fn includes_nested_too_deeply_are_a_gap() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_DEPTH {
+            let text = format!("\\input{{f{}}}\n", i + 1);
+            std::fs::write(d.path().join(format!("f{i}.tex")), text).unwrap();
+        }
+        let p = Paper::load(&d.path().join("f0.tex")).unwrap();
+        assert_eq!(p.missing.len(), 1);
+        assert_eq!(p.missing[0].why, Skip::TooDeep);
+        assert!(p.missing[0].is_gap());
+    }
+
+    #[test]
+    fn candidate_main_files_stay_on_one_line() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["a\n.tex", "b.tex"] {
+            std::fs::write(d.path().join(name), "\\documentclass{article}\n").unwrap();
+        }
+        let message = find_main(d.path()).unwrap_err().to_string();
+        assert!(message.contains(": a\\n.tex, b.tex;"), "{message}");
     }
 
     #[test]

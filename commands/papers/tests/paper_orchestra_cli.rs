@@ -411,13 +411,252 @@ fn missing_and_refused_includes_are_warned_on_every_paper_gate() {
     write(&d.path().join("refs.bib"), "@article{known,\n title={T}}\n");
     let (paper, bib) = (d.path().join("paper"), d.path().join("refs.bib"));
     let o = po(&["orphan-cites", s(&paper), s(&bib)]);
-    assert_eq!(code(&o), 0);
+    assert_eq!(code(&o), 2);
     assert!(
         err(&o).contains("nowhere") && err(&o).contains("/etc/hostname"),
         "{}",
         err(&o)
     );
-    assert!(err(&po(&["anti-leakage", s(&paper)])).contains("not found or refused"));
+    let pool = d.path().join("pool.json");
+    write(&pool, r#"{"papers":[{"bibtex_key":"known"}]}"#);
+    let (code, text) = ran(&["citation-coverage", "--tex", s(&paper), "--pool", s(&pool)]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("main.tex:2: `nowhere`: there is no such file"));
+    assert!(text.contains("main.tex:3: `/etc/hostname`: it is outside"));
+}
+
+/// The gates that read a paper, each with the words of its pass.
+struct Gates {
+    dir: tempfile::TempDir,
+}
+
+const PASSES: [&str; 5] = [
+    "OK: no anti-leakage",
+    "OK: no orphan",
+    "PASS",
+    "PASS",
+    "no structural flags\n",
+];
+
+impl Gates {
+    /// A paper on which every gate passes, with `line` in it.
+    fn new(line: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("log.md"),
+            "| run | accuracy |\n|---|---|\n| a | 91.5 |\n",
+        );
+        write(&dir.path().join("ledger.json"), r#"{"entries":[]}"#);
+        write(
+            &dir.path().join("refs.bib"),
+            "@article{known,\n title={T}}\n",
+        );
+        write(
+            &dir.path().join("paper/main.tex"),
+            &format!("\\documentclass{{article}}\n\\begin{{document}}\n{line}\n\\cite{{known}}\n\\end{{document}}\n"),
+        );
+        Self { dir }
+    }
+
+    fn at(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Runs every gate: the status and what was printed.
+    fn run(&self) -> [(i32, String); 5] {
+        let paper = self.at("paper");
+        let (paper, bib) = (s(&paper).to_string(), self.at("refs.bib"));
+        let claims = |kind: &str, name: &str| {
+            ran(&[
+                "claim-evidence",
+                "--paper",
+                &paper,
+                kind,
+                s(&self.at(name)),
+                "--out",
+                s(&self.at(&format!("{name}-report.json"))),
+                "--out-md",
+                s(&self.at(&format!("{name}-report.md"))),
+            ])
+        };
+        [
+            ran(&["anti-leakage", &paper]),
+            ran(&["orphan-cites", &paper, s(&bib)]),
+            claims("--log", "log.md"),
+            claims("--ledger", "ledger.json"),
+            ran(&[
+                "reverse-outline",
+                "--paper",
+                &paper,
+                "--out",
+                s(&self.at("outline.md")),
+                "--json",
+                s(&self.at("outline.json")),
+            ]),
+        ]
+    }
+
+    const REPORTS: [&'static str; 6] = [
+        "log.md-report.json",
+        "log.md-report.md",
+        "ledger.json-report.json",
+        "ledger.json-report.md",
+        "outline.md",
+        "outline.json",
+    ];
+
+    fn reports(&self) -> Vec<String> {
+        Self::REPORTS
+            .iter()
+            .map(|name| std::fs::read_to_string(self.at(name)).unwrap())
+            .collect()
+    }
+
+    fn refused(&self, name: &str, why: &str) {
+        for ((code, text), pass) in self.run().iter().zip(PASSES) {
+            assert_eq!(*code, 2, "{text}");
+            assert!(!text.contains(pass), "{text}");
+            assert!(text.contains("this is not a pass"), "{text}");
+            assert!(
+                text.contains(&format!("main.tex:3: `{name}`: {why}")),
+                "{text}"
+            );
+        }
+        for report in self.reports() {
+            assert!(report.contains(&format!("`{name}`")), "{report}");
+        }
+    }
+
+    fn passed(&self) {
+        for (code, text) in self.run() {
+            assert_eq!(code, 0, "{text}");
+        }
+        for report in self.reports() {
+            assert!(
+                !report.contains("ncomplete") && !report.contains("not_read"),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_gate_does_not_pass_over_an_include_it_did_not_read() {
+    let gates = Gates::new("\\input{sections/results}");
+    gates.refused("sections/results", "there is no such file");
+    write(&gates.at("paper/sections/results.tex"), "Text.\n");
+    gates.passed();
+    Gates::new("\\include{sections/results}").refused("sections/results", "there is no such file");
+    Gates::new("\\input{sections/#1}").refused("sections/#1", "its name is made by a macro");
+
+    // A directory in the place of the file.
+    let gates = Gates::new("\\input{odd}");
+    std::fs::create_dir(gates.at("paper/odd.tex")).unwrap();
+    gates.refused("odd", "it cannot be read: not a regular file");
+
+    // In a file that is itself included.
+    let gates = Gates::new("\\input{a}");
+    write(&gates.at("paper/a.tex"), "\n\\input{b}\n");
+    for (code, text) in gates.run() {
+        assert_eq!(code, 2, "{text}");
+        assert!(
+            text.contains("a.tex:2: `b`: there is no such file"),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gate_does_not_pass_over_a_link_to_nowhere() {
+    let gates = Gates::new("\\input{a}");
+    std::os::unix::fs::symlink("nowhere", gates.at("paper/a.tex")).unwrap();
+    gates.refused("a", "it cannot be read: a link to nowhere");
+}
+
+#[test]
+fn comments_and_files_outside_the_paper_leave_the_status_alone() {
+    Gates::new("% \\input{gone}").passed();
+    for name in ["../gone", "../shared", "/gone/a", "~/gone"] {
+        let gates = Gates::new(&format!("\\input{{{name}}}"));
+        write(&gates.at("shared.tex"), "someone@example.org");
+        gates.passed();
+        for (_, text) in gates.run() {
+            assert!(
+                text.contains(&format!(
+                    "WARN: \\input/\\include not followed: main.tex:3: `{name}`: it is outside"
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_that_comes_with_tex_is_not_part_of_the_paper() {
+    for name in ["glyphtounicode", "glyphtounicode.tex", "epsf", "pstricks"] {
+        let gates = Gates::new(&format!("\\input{{{name}}}"));
+        gates.passed();
+        for (_, text) in gates.run() {
+            let warning = format!("main.tex:3: `{name}`: it is not in the paper and is taken");
+            assert!(text.contains(&warning), "{text}");
+        }
+    }
+
+    // The paper's own file of that name is read and checked.
+    let gates = Gates::new("\\input{glyphtounicode}");
+    write(
+        &gates.at("paper/glyphtounicode.tex"),
+        "someone@example.org \\cite{ghost}.\n\nWe reach 77.7\\% accuracy on the held-out part of the data that we describe in this paper.\n",
+    );
+    let runs = gates.run();
+    for ((code, text), want) in runs.iter().zip([1, 1, 1, 1, 0]) {
+        assert_eq!(*code, want, "{text}");
+        assert!(!text.contains("taken for"), "{text}");
+    }
+    assert!(gates.reports()[4].contains("held-out"));
+
+    // A missing file beside it is still missing.
+    let gates = Gates::new("\\input{gone}\n\\input{glyphtounicode}");
+    gates.refused("gone", "there is no such file");
+}
+
+#[test]
+fn a_file_that_includes_itself_leaves_the_status_alone() {
+    let gates = Gates::new("\\input{a}");
+    write(&gates.at("paper/a.tex"), "\\input{a}\n");
+    gates.passed();
+    for (_, text) in gates.run() {
+        assert!(text.contains("it includes itself (its text was checked once)"));
+    }
+}
+
+#[test]
+fn findings_are_still_shown_beside_an_include_that_was_not_read() {
+    let gates = Gates::new(
+        "someone@example.org \\cite{ghost}.\n\nWe reach 77.7\\% accuracy.\n\\input{gone}",
+    );
+    let wants = [
+        "email: someone@example.org",
+        "  - ghost",
+        "[77.7",
+        "[77.7]",
+        "Reverse outline: ",
+    ];
+    for ((code, text), want) in gates.run().iter().zip(wants) {
+        assert_eq!(*code, 2, "{text}");
+        assert!(
+            text.contains(want) && text.contains("main.tex:6: `gone`"),
+            "{text}"
+        );
+    }
+    // A .bib file without entries was, and is, an error of its own.
+    write(&gates.at("refs.bib"), "");
+    let (code, text) = &gates.run()[1];
+    assert!(
+        *code == 2 && text.contains("no @entry keys") && text.contains("`gone`"),
+        "{text}"
+    );
 }
 
 #[test]

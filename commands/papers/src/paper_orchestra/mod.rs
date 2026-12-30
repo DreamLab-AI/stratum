@@ -39,8 +39,13 @@
 //! What a scan finds and cannot read does not pass: a file in a directory that
 //! may not be entered, a link to nowhere, or an entry that has vanished since
 //! the scan listed it. Only a name that is not there counts as absent.
-//! An included file is the exception outside `arxiv-preflight`: it gives a
-//! warning on standard error and leaves the status alone.
+//!
+//! An `\input` or `\include` file that is missing or cannot be read is an error
+//! (2) in `arxiv-preflight`, `anti-leakage`, `orphan-cites`, `claim-evidence` and
+//! `reverse-outline`, because text that was not read may hold what they look for.
+//! `citation-coverage` only warns: more text could add citations and not take any
+//! away. A file outside the main file's directory is never read, and outside
+//! `arxiv-preflight` it only gives a warning (see [`tex::Skipped::is_gap`]).
 
 #![deny(missing_docs)]
 

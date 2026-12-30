@@ -38,9 +38,31 @@ named with the reason.
 | `worklog` | the worklog or a file given to it | 1 |
 
 An `\input` or `\include` file that is missing or cannot be read is an error (2)
-in `arxiv-preflight`. The other commands that read a paper only warn on standard
-error that its text was not checked, and can still exit with 0. Treat such a run
-as incomplete.
+in `arxiv-preflight` and, since version 0.1.4, in `anti-leakage`, `orphan-cites`,
+`claim-evidence` and `reverse-outline`. These four named it in a warning before
+and could still exit with 0. They check the rest, print what they find, name each
+file with the line that asks for it and the reason, and say that the run is not a
+pass. A report that they write says so too. Missing and unreadable have the same
+status, because in both cases nobody looked at the text. While a section is not
+written yet, comment out its line: a commented-out include is not followed.
+
+- The same goes for an include whose name is made by a macro
+  (`\input{sections/#1}`) and for one nested more than 32 files deep. These
+  commands do not expand macros, so give them a paper with plain names.
+- An include counts wherever it stands: in a verbatim example, after
+  `\end{document}`, in `\IfFileExists{x}{\input{x}}{}`, between `\iffalse` and
+  `\fi` and in the `comment` environment too.
+- `glyphtounicode`, `epsf` and `pstricks` come with TeX. If the paper has no file
+  of that name, these four commands only warn. `arxiv-preflight` still gives an
+  error.
+- A file outside the main file's directory is never read. Outside
+  `arxiv-preflight` it gives a warning and leaves the status alone, so a run
+  with such a warning is incomplete even if it exits with 0. A file that includes
+  itself is read once and gives a warning too.
+- `citation-coverage` only warns: more text could add citations and not take any
+  away.
+- Only `\input{...}` and `\include{...}` are seen. `\input name` without braces,
+  `\subfile`, `\import` and the like are not followed, and nothing says so.
 
 A link to nowhere counts as unreadable, and so does an entry that vanishes after
 the scan has listed it. The search for a main file does not consider links.
