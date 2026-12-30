@@ -416,15 +416,49 @@ fn a_circle_is_found_and_what_leads_into_it_has_no_value() {
 
 #[test]
 fn a_long_chain_is_followed_without_recursion() {
-    let links = 60_000;
+    // As many as a file may hold, on a stack too small for a call for each.
+    let links = 20_000;
     let mut text = String::from(r#"{"t0":{"$type":"number","$value":7}"#);
     for link in 1..links {
         let _ = write!(text, r#","t{link}":{{"$value":"{{t{}}}"}}"#, link - 1);
     }
     text.push('}');
-    let (code, out, err) = tokens(&text, &[]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("t.json"), text).expect("write the file");
+    let out = Command::new("/bin/sh")
+        .args(["-c", "ulimit -s 256 && exec \"$0\" tokens t.json", BIN])
+        .current_dir(dir.path())
+        .output()
+        .expect("run stratum-uiux with a small stack");
+    let (code, out, err) = parts(&out);
     assert_eq!(code, 0, "{err}");
-    assert!(out.ends_with("t59999\tnumber\t7\tt59998\n"));
+    assert!(out.ends_with("t19999\tnumber\t7\tt19998\n"));
+}
+
+#[test]
+fn tokens_and_groups_are_limited_together() {
+    // A group, the tokens in it, and as many groups with nothing in them.
+    let file = |tokens: usize| {
+        let mut text = String::from(r#"{"g":{"$description":"d""#);
+        for n in 0..tokens {
+            let _ = write!(text, r#","t{n}":{{"$type":"number","$value":1}}"#);
+        }
+        text.push('}');
+        for n in 0..9_999 {
+            let _ = write!(text, r#","e{n}":{{}}"#);
+        }
+        text.push('}');
+        text
+    };
+    let (code, _, err) = tokens(&file(10_000), &[]);
+    assert_eq!(
+        (code, err.as_str()),
+        (0, "10000 tokens, 0 errors, 0 notes\n")
+    );
+    let over = file(10_001);
+    refused(&over, "the file holds more than 20000 tokens and groups");
+    let (code, out, _) = tokens(&over, &["--json"]);
+    assert_eq!((code, out.as_str()), (2, ""));
 }
 
 #[test]
@@ -560,6 +594,13 @@ fn a_note_is_said_and_is_not_an_error() {
                 r##"{"colorSpace":"srgb","components":[1,0,0],"hex":"#fe0000"}"##,
             ),
             "is #fe0000 and the components are #ff0000",
+        ),
+        (
+            one(
+                "color",
+                r#"{"colorSpace":"srgb","components":[1,"none",0]}"#,
+            ),
+            "$value.components[1]: \"none\" is read as 0 [Color 4.1.1]",
         ),
         (
             one("gradient", &format!(r#"[{{"color":{RED},"position":42}}]"#)),

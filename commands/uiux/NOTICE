@@ -1,4 +1,4 @@
-stratum-uiux 0.5.0
+stratum-uiux 0.5.1
 First-party Stratum command, AGPL-3.0-only, written for this repository
 in December 2026. Source-only. It embeds third-party data under the MIT
 licence, and its `design-system` subcommand is a port of a third-party
@@ -554,7 +554,8 @@ The names of the types, of their parts, of the font weights, of the line
 styles and of the colour spaces, and the ranges, are theirs, because a
 reader of the format needs them. No sentence of either is here. That a
 colour component written `none` is rendered as 0 is CSS Color Module
-Level 4's rule, to which the Color Module points.
+Level 4's rule, to which the Color Module points; since version 0.5.1 a
+note says so for each such component of an sRGB colour.
 
 The JSON examples printed in the two documents, with their comments taken
 out, were run through the command by hand on 30 December 2026. No example

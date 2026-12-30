@@ -81,6 +81,9 @@ pub(crate) struct Report {
     pub(crate) carried: Vec<(String, String, usize)>,
     /// Entries the catalogue says are merged or dropped.
     pub(crate) skipped: Vec<(String, &'static str)>,
+    /// Merged names whose target is an `overlay` slot that no module and no
+    /// overlay fills, each with that target: the store has neither.
+    pub(crate) unfilled: Vec<(String, String)>,
     /// Entries that should have been carried and could not be, with why.
     pub(crate) failed: Vec<(String, String)>,
 }
@@ -260,6 +263,12 @@ pub(crate) fn build_layers(
     let mut index = Vec::new();
     for entry in all {
         if !entry.action.carried() && !replacements.contains_key(&entry.name) {
+            if entry.action == Action::Merge && !carried_names.contains(&entry.merge_into.as_str())
+            {
+                report
+                    .unfilled
+                    .push((entry.name.clone(), entry.merge_into.clone()));
+            }
             report.skipped.push((
                 entry.name.clone(),
                 match entry.action {

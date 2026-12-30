@@ -239,6 +239,17 @@ fn sm14_a_merged_name_points_to_a_skill_a_store_can_hold_and_is_refused_elsewher
     let built = store(&slot, &out, &["--strict", "--module", text(&supplied)]);
     assert!(built.status.success(), "{}", stderr(&built));
     assert_eq!(index(&out), ["new"]);
+    assert_eq!(stderr(&built), "");
+
+    // Into the same slot with nothing to fill it: said, and no failure.
+    let out = tmp.path().join("store-unfilled");
+    let built = store(&slot, &out, &["--strict"]);
+    assert!(built.status.success(), "{}", stderr(&built));
+    assert_eq!(index(&out), [""; 0]);
+    assert_eq!(
+        stderr(&built),
+        "merged old: into new, an overlay slot that nothing fills, so the store has neither\n"
+    );
 
     // Into a name that no store can hold.
     for decided in ["drop", "merge"] {
