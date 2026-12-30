@@ -1,4 +1,4 @@
-stratum-evidence 0.1.1 (stratum-plan, stratum-experiment, stratum-provenance)
+stratum-evidence 0.1.2 (stratum-plan, stratum-experiment, stratum-provenance)
 First-party Stratum command, MIT OR Apache-2.0. Source-only: stratum-plan
 embeds the planning templates from skills/engineering/bhil-methodology at
 build time, so it builds in the Stratum tree and is not packed as a
@@ -12,3 +12,6 @@ directory at the git revision you built from, with Cargo.lock.
 
 Validation: unit and integration tests on Linux. No live workspace image
 or host deployment was tested.
+
+Version 0.1.2, 30 December 2026: stratum-plan refuses front matter of more
+than 16 KiB, or with an alias of an anchor, before parsing it.

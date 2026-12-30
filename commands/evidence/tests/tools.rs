@@ -150,6 +150,94 @@ fn verify_chain_then_break_it() {
     call(d, PLAN, &["check"], false);
 }
 
+/// Front matter that is long, or that repeats itself, is refused before it is parsed.
+#[test]
+fn front_matter_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    plan(d);
+    let file = d.join("docs/planning/sprints/S-01.md");
+    let head = "id: S-01\ntitle: T\nstatus: planning\nstart: 2026-01-01\nend: 2026-01-31\n";
+    let check = |extra: &str, body: &str, refused: Option<&str>| {
+        let front = format!("{head}{extra}");
+        fs::write(&file, format!("---\n{front}\n---\n{body}")).unwrap();
+        let started = std::time::Instant::now();
+        let out = call(d, PLAN, &["check"], refused.is_none());
+        // Without the limits, the hostile file below takes over a minute in a debug build.
+        assert!(started.elapsed().as_secs() < 20, "{extra:.40}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        if let Some(reason) = refused {
+            assert_eq!(out.status.code(), Some(1));
+            assert!(error.contains("S-01.md: front matter has "), "{error}");
+            assert!(error.contains(reason), "{error}");
+            let new = call(d, PLAN, &["new", "prd", "T"], false);
+            assert!(String::from_utf8_lossy(&new.stderr).contains(reason));
+        }
+    };
+    const LIMIT: usize = 16 * 1024;
+    let filled = |size: usize| format!("note: {}", "x".repeat(size - head.len() - 6));
+    check(&filled(LIMIT - 1), "Body", None);
+    check(&filled(LIMIT), "Body", None);
+    let reason = "16385 bytes, over the limit of 16384";
+    check(&filled(LIMIT + 1), "Body", Some(reason));
+    // The body does not count.
+    check("note: x", &"Body\n".repeat(LIMIT), None);
+
+    let aliased = |name: &str| {
+        format!("an anchor `&{name}` and its alias `*{name}`; write the value out in each place")
+    };
+    check("a: &a [x]\nb: *a", "Body", Some(&aliased("a")));
+    // An anchor alone is accepted, and so are other names, words and globs with an asterisk.
+    let words = "*must* *should* ".repeat(6);
+    check(&format!("a: &x y\nnote: \"{words} &x\""), "Body", None);
+    let inside = "a*x 2**x src/*x *.rs ".repeat(50);
+    check(&format!("a: &x y\nnote: \"{inside}\""), "Body", None);
+
+    // Three kilobytes that took nine seconds and over three gigabytes in a release build.
+    let hostile = format!(
+        "a: &a [{}x]\nb: &b [{}x]\nc: [{}x]",
+        "x,".repeat(600),
+        "*a,".repeat(300),
+        "*b,".repeat(300)
+    );
+    check(&hostile, "Body", Some(&aliased("a")));
+    let tower = "b: &b [*a,*a,*a]\nc: &c [*b,*b]\nd: &d [*c,*c]\ne: &e [*d,*d]\nf: [*e]";
+    let tower = format!("a: &a [{}x]\n{tower}", "x,".repeat(8000));
+    check(&tower, "Body", Some(&aliased("a")));
+    // Each alias beside its own anchor doubles the value: ten make 1,024 copies.
+    let around = |inner: String| {
+        ('b'..='j').fold(format!("&a [{inner}]"), |value, name| {
+            let last = char::from(name as u8 - 1);
+            format!("&{name} [{value}, *{last}]")
+        })
+    };
+    let room = LIMIT - head.len() - around(String::new()).len() - "z: [, *j]".len();
+    let nested = format!("z: [{}, *j]", around(vec!["{a}"; room / 4].join(",")));
+    assert!((LIMIT - 4..=LIMIT).contains(&(head.len() + nested.len())));
+    check(&nested, "Body", Some(&aliased("a")));
+
+    // The slowest shape that passes both limits is refused for its nesting.
+    let deep = format!("a: {}", "[".repeat(LIMIT - head.len() - 3));
+    fs::write(&file, format!("---\n{head}{deep}\n---\nBody")).unwrap();
+    let out = call(d, PLAN, &["check"], false);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("recursion limit exceeded"));
+}
+
+/// `new` writes no file that `check` would then refuse.
+#[test]
+fn a_draft_over_the_limit_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    plan(d);
+    call(d, PLAN, &["new", "prd", "Short"], true);
+    let out = call(d, PLAN, &["new", "prd", &"x".repeat(17_000)], false);
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("PRD-002.md: front matter has 17"), "{error}");
+    assert!(!d.join("docs/planning/specs/PRD-002.md").exists());
+    call(d, PLAN, &["check"], true);
+}
+
 fn repo(d: &Path) {
     call(d, "git", &["init", "-q"], true);
     call(
