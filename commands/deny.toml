@@ -9,8 +9,10 @@
 # deny.toml of the one command it is for, with a reason and a
 # `review again by` date, which CI reads there and not here.
 #
-# CI blocks on licences, bans and sources. It reports advisories, among them
-# yanked crates, and does not block on them; see the job.
+# CI blocks on licences, bans, sources and vulnerabilities. For unmaintained,
+# unsound and yanked crates and for notices the job turns the errors that this
+# file gives into warnings, and shows them in full. The same command by hand is
+# in README.md. `statcraft` has no such manifest and is not covered.
 
 [graph]
 all-features = true

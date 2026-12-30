@@ -209,11 +209,17 @@ jobs:
   # The lock file of every workspace command (docs/design/addons.md, D36), which
   # the job above does not see.
   #
-  # A GREEN JOB DOES NOT MEAN THAT THERE IS NO ADVISORY. The job blocks on
-  # licences, bans and sources. Advisories, yanked crates among them, are
-  # reported in full with a warning for each command and do not block, because
-  # what to do about the known ones is not decided (D36, open points). No
-  # advisory is ignored anywhere. A check that could not run at all does block.
+  # A GREEN JOB MEANS NO KNOWN VULNERABILITY IN THE COVERED COMMANDS, AND NO MORE.
+  # The job blocks on licences, bans and sources, on an advisory for a
+  # vulnerability, and on a check that could not run (except the look for yanked
+  # crates: without the crates.io index it gives the warning `index-failure` and
+  # does not block). Advisories of the other kinds (unmaintained, unsound, notice)
+  # and yanked crates are reported in full with a warning for each command and do
+  # not block (D36). An advisory that states no kind is a vulnerability. None is
+  # ignored anywhere.
+  #
+  # The advisory database is read as it is on the day, so a new entry can fail a
+  # pull request that did not cause it: commands/README.md says what to do then.
   #
   # The policy is commands/deny.toml, or the command's own deny.toml where it has
   # one. `statcraft` has no manifest at the top of its directory and is not
@@ -236,11 +242,12 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP/cargo-deny" --strip-components=1
           echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
       # Every command is checked before the job fails, so one run names them all.
-      - name: Check every command (blocks on licences, bans and sources, not on advisories)
+      - name: Check every command (blocks on licences, bans, sources and vulnerabilities)
         run: |
           set -eu
           failed=
           unread=
+          vulnerable=
           advised=
           log=$RUNNER_TEMP/advisories.txt
           for manifest in commands/*/Cargo.toml; do
@@ -251,27 +258,47 @@ jobs:
             echo "::group::$dir: licences, bans, sources ($policy)"
             deny licenses bans sources || failed="$failed $dir"
             echo "::endgroup::"
-            echo "::group::$dir: advisories (reported, not blocking)"
+            echo "::group::$dir: advisories (a vulnerability blocks, the rest is reported)"
             status=0
-            deny advisories > "$log" 2>&1 || status=$?
+            # By default every kind is an error. These four become warnings, which
+            # leaves vulnerabilities, and any kind that cargo-deny adds later.
+            deny -W unmaintained -W unsound -W notice -W yanked advisories > "$log" 2>&1 || status=$?
             cat "$log"
             echo "::endgroup::"
-            if [ "$status" -eq 0 ]; then continue; fi
             # The closing line tells findings from a check that did not run, for
             # example because the advisory database could not be fetched.
-            if ! grep -q '^advisories FAILED' "$log"; then
-              unread="$unread $dir"
-              continue
+            case "$status $(grep -oE '^advisories (ok|FAILED)' "$log" || true)" in
+              '0 advisories ok' | '1 advisories FAILED') ;;
+              *) unread="$unread $dir"; continue ;;
+            esac
+            # Each finding starts with a line `level[kind]: ...`; an advisory's
+            # own number follows it.
+            found() {
+              awk -v level="$1" '
+                /^(error|warning)\[/ {
+                  split($0, head, /[][]/); on = head[1] == level; kind = head[2]
+                  if (on && kind !~ /^(vulnerability|unmaintained|unsound|notice)$/) print kind
+                }
+                on && match($0, /ID: RUSTSEC-[0-9]+-[0-9]+/) {
+                  print substr($0, RSTART + 4, RLENGTH - 4) " (" kind ")"; on = 0
+                }' "$log" | sort -u | paste -sd, - | sed 's/,/, /g'
+            }
+            if [ "$status" -ne 0 ]; then
+              ids=$(found error)
+              echo "::error title=Vulnerability in $dir::$dir: ${ids:-see the log}"
+              vulnerable="$vulnerable $dir"
             fi
-            ids=$(grep -oE 'ID: RUSTSEC-[0-9]{4}-[0-9]{4}' "$log" | cut -d' ' -f2 | sort -u | tr '\n' ' ' || true)
-            if grep -q '^error\[yanked\]' "$log"; then ids="${ids}yanked-crate "; fi
-            echo "::warning title=Advisories in $dir (not blocking)::$dir: ${ids:-see the log}"
-            advised="$advised $dir"
+            ids=$(found warning)
+            if [ -n "$ids" ]; then
+              echo "::warning title=Advisories in $dir (not blocking)::$dir: $ids"
+              advised="$advised $dir"
+            fi
           done
           echo "Advisories, reported and not blocking, in:${advised:- none}"
+          if [ -n "$vulnerable" ]; then echo "::error::A crate has a known vulnerability (commands/README.md says what to do) in:$vulnerable"; fi
           if [ -n "$unread" ]; then echo "::error::The advisory check did not run for:$unread"; fi
           if [ -n "$failed" ]; then echo "::error::Licences, bans or sources failed for:$failed"; fi
-          [ -z "$failed$unread" ]
+          [ -z "$failed$unread$vulnerable" ]
   # The RVF export sidecar is a Cargo workspace of its own (sidecars/stratum-rvf),
   # excluded from the root one, with its own lockfile and deny.toml: the RVF
   # crates bring a licence and an advisory the root policy does not accept.
