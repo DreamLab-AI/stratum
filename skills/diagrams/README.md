@@ -4,7 +4,7 @@
 |---|---|---|
 | `mermaid-diagrams` | Draw one Mermaid diagram for documentation and check that it parses | `node`, `stratum-mermaid` |
 | `diagrams-as-code` | Explain how a repository fits together with Mermaid diagrams whose path and line citations are checked | `node`, `git`, `stratum-diagram-index` |
-| `sealmap-review` | Check such diagrams against the source they cite, rotate that review across a corpus, and optionally prepare a diagram-only review by a model | `git`, `stratum-diagram-index`, `stratum-mermaid`, `stratum-sealmap-review` |
+| `sealmap-review` | Check such diagrams against the source they cite, rotate that review across a corpus, and optionally prepare a diagram-only review by a model | `node`, `git`, `stratum-diagram-index`, `stratum-mermaid`, `stratum-sealmap-review` |
 | `fossflow` | Write an isometric diagram of a network, a system or an architecture as a JSON file that the FossFLOW editor opens, in its compact form or its full model, and check the file against that editor's schema offline | `stratum-isometric` |
 | `diagram-design` | Lay out one finished figure by hand as a static HTML file with inline SVG, for a slide, an article or a report: 21 types, among them architecture, flowchart, sequence, ER, swimlane, timeline and simple charts | nothing; a browser for a PNG |
 | `art` | Turn an idea into a brief for an illustration (a prompt or a drawing plan) and review the picture that comes back: editorial illustration, comic, sketchnote, annotated screenshot, concept map, illustrated timeline, step, number and quote cards | nothing; it includes no image generator |

@@ -39,7 +39,7 @@ commands = ["node", "stratum-mermaid"]
 name = "sealmap-review"
 action = "keep"
 class = "toolchain"
-commands = ["git", "stratum-diagram-index", "stratum-mermaid", "stratum-sealmap-review"]
+commands = ["node", "git", "stratum-diagram-index", "stratum-mermaid", "stratum-sealmap-review"]
 
 [[skill]]
 name = "anatomy"
