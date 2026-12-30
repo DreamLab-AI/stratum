@@ -34,7 +34,7 @@ slop-scan chapters --severity high
 
 So look at `files scanned` as well as the status, and turn a word-processor file into plain text first. With status 2 the report can still say "Clean": the scan was incomplete, and the reason is on standard error. A settings file in the draft's folder or any folder above it can switch rules off, and the report does not say so.
 
-It skips fenced code, lines that begin with `>`, front matter, and any line that contains `slop-ignore`. A line that only *starts* with inline code in three backticks counts as the start of fenced code, and then everything down to the next such line, or to the end of the draft is skipped without a word, spelling included. If the draft has such a line, change it in a copy and scan that.
+It skips fenced code, lines that begin with `>`, front matter, and any line that contains `slop-ignore`. A line that only *starts* with inline code in three backticks counts as the start of fenced code, and then everything down to the next such line, or to the end of the draft, is skipped without a word, spelling included. If the draft has such a line, change it in a copy and scan that.
 
 ## Reading the answer
 
