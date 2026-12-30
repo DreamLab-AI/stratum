@@ -66,12 +66,15 @@ class = "prompt"
 # A guide to building an interface to a written design specification,
 # written here from cited sources: the Design Tokens Format Module,
 # WCAG 2.2, the ARIA Authoring Practices Guide and two governments'
-# published guidance. It carries one made-up token file and no program.
+# published guidance. It carries one made-up token file with a list of
+# its colour pairs, and no program.
 # Its contrast measurements use `stratum-uiux contrast` where that
 # command is installed, as `design-audit` does, and its search for a
 # direction uses `stratum-uiux` as `ui-ux-reference` describes; neither
 # is declared, because a declared command is a required one and the
 # guide's reading and decision record need none. Nothing is fetched.
+# deploy/skills/catalogue.toml merges bencium-creative and open-design
+# into this skill.
 # Named bencium-controlled-ux-designer in Agentbox and in
 # deploy/skills/catalogue.toml until 29 December 2026.
 [[skill]]

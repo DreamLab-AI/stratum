@@ -1,9 +1,10 @@
 //! Search pinned UI and UX reference tables, offline, combine their rows
-//! into one design recommendation, and compute the WCAG contrast ratio of
-//! colour pairs.
+//! into one design recommendation, compute the WCAG contrast ratio of colour
+//! pairs, and check a design token file.
 //!
-//! The tables are compiled in. The command reads no file, starts no program
-//! and makes no network request; `contrast` reads standard input when it is
+//! The tables are compiled in. The command starts no program and makes no
+//! network request. `tokens` reads the files it is given, and nothing else
+//! here opens one to read it; `contrast` reads standard input when it is
 //! given no pair as an argument. It writes to standard output and standard
 //! error, and `design-system --output-dir DIR` also writes Markdown files
 //! under the folder it is given.
@@ -13,6 +14,7 @@ mod persist;
 mod rank;
 mod render;
 mod tables;
+mod tokens;
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -36,7 +38,7 @@ const COLOUR: &str = "colour";
 #[derive(Parser)]
 #[command(
     version,
-    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes; combine them into one design system for a product; or compute the WCAG contrast ratio of colour pairs"
+    about = "Search pinned UI and UX reference tables offline: styles, palettes, font pairings, guidelines, chart types and per-stack notes; combine them into one design system for a product; compute the WCAG contrast ratio of colour pairs; or check a design token file"
 )]
 struct Args {
     #[command(subcommand)]
@@ -152,6 +154,51 @@ enum Command {
         /// Print JSON: the thresholds, the counts and each pair with its
         /// line number, the ratio cut to two places, and true, false or,
         /// for an unchecked pair, null for each threshold.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a design token file, and print its tokens or its colour pairs
+    ///
+    /// The file is read strictly against the Design Tokens Format Module
+    /// 2025.10 and its Color Module. Every reference is followed and every
+    /// value is held to its type. An error names the section it rests on.
+    ///
+    /// With no pair the output is a table, tab separated: token, type, value
+    /// and the token it refers to. With pairs it is one line for each, as
+    /// `contrast` reads them:
+    ///
+    ///   stratum-uiux tokens brand.tokens.json
+    ///   stratum-uiux tokens brand.tokens.json --pairs brand.pairs.txt |
+    ///     stratum-uiux contrast
+    ///
+    /// The format does not say which colour sits on which, and this command
+    /// does not guess: it prints the pairs that are named. A pair is
+    /// {FOREGROUND} {BACKGROUND} [LABEL...], each name in curly braces as a
+    /// reference is written in the file. A pair without two opaque colours
+    /// is printed with the word `uncomputed`, which `contrast` reports as
+    /// unchecked. A colour outside srgb is given by its hex fallback, with a
+    /// note.
+    ///
+    /// Errors, notes and counts go to standard error, or into the report
+    /// with --json. A note is something the format allows.
+    ///
+    /// Exit status: 0 when no error was found; 1 when one was; 2 when a pair
+    /// has no two colours, no pair was read from --pairs, the file holds no
+    /// token, or it was refused: not a regular file, not JSON, a name given
+    /// twice in one object, over 4 MiB, 128 or more levels deep, a path
+    /// over 512 bytes, or a use of $extends or $ref, which are not read.
+    #[command(verbatim_doc_comment)]
+    Tokens {
+        /// The token file.
+        file: PathBuf,
+        /// One pair as one quoted argument: '{NAME} {NAME} [LABEL...]'.
+        #[arg(value_name = "PAIR")]
+        pairs: Vec<String>,
+        /// Read the pairs from this file, one to a line. Blank lines and
+        /// lines that begin with a semicolon are skipped.
+        #[arg(long = "pairs", value_name = "LIST", conflicts_with = "pairs")]
+        list: Option<PathBuf>,
+        /// Print JSON: the tokens, the errors, the notes and the pairs.
         #[arg(long)]
         json: bool,
     },
@@ -423,7 +470,7 @@ struct Reply {
     remark: Option<String>,
     matched: bool,
     /// The output is to be printed, but part of what was asked could not be
-    /// answered: exit status 2. Only `contrast` sets it.
+    /// answered: exit status 2. `contrast` and `tokens` set it.
     incomplete: bool,
 }
 
@@ -862,6 +909,27 @@ fn run_contrast(pairs: &[String], as_json: bool) -> Result<Reply> {
     })
 }
 
+/// Check a token file and format its tokens or the pairs that were named.
+fn run_tokens(file: &Path, pairs: &[String], list: Option<&Path>, as_json: bool) -> Result<Reply> {
+    // The pairs are read first: a mistake in them costs no work on the file.
+    let pairs = match list {
+        Some(list) => Some(tokens::read_file(list, contrast::INPUT_LIMIT)?),
+        None if pairs.is_empty() => None,
+        None => Some(pairs.join("\n")),
+    };
+    let pairs = pairs.as_deref().map(tokens::read_pairs).transpose()?;
+    let text = tokens::read_file(file, tokens::FILE_LIMIT)?;
+    let root = tokens::parse(&text)?;
+    let answer = tokens::File::check(&root)?.answer(pairs.as_deref(), as_json)?;
+    let remark = answer.remark.trim_end();
+    Ok(Reply {
+        out: answer.out,
+        remark: (!remark.is_empty()).then(|| remark.to_owned()),
+        matched: !answer.faulty,
+        incomplete: answer.incomplete,
+    })
+}
+
 fn run(command: Command) -> Result<Reply> {
     let whole = |out| Reply {
         out,
@@ -904,6 +972,12 @@ fn run(command: Command) -> Result<Reply> {
             replace,
         }),
         Command::Contrast { pairs, json } => run_contrast(&pairs, json),
+        Command::Tokens {
+            file,
+            pairs,
+            list,
+            json,
+        } => run_tokens(&file, &pairs, list.as_deref(), json),
         Command::Source => Ok(whole(format!(
             "{}\n{}\n{}",
             tables::SOURCE,
@@ -925,9 +999,11 @@ fn emit(mut stream: impl io::Write, text: &str) -> io::Result<()> {
     }
 }
 
-/// 0: done. 1: the search matched no row, or the query named no product
-/// type. 2: the request was refused, the output could not be written, or
-/// `contrast` could not compute every line it was given or was given none.
+/// 0: done. 1: the search matched no row, the query named no product type,
+/// or the token file has an error. 2: the request was refused, the output
+/// could not be written, `contrast` could not compute every line it was
+/// given or was given none, or `tokens` found no token or no colour for a
+/// pair.
 fn main() -> ExitCode {
     let args = match Args::try_parse() {
         Ok(args) => args,

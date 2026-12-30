@@ -89,7 +89,15 @@ A small complete file:
 
 [`examples/brand.tokens.json`](../examples/brand.tokens.json) is a fuller one: seven colour values, and roles for text, surfaces, borders, the primary action, the focus indicator, control size, spacing, type and motion, thirty tokens in all. It is made up, it is not a recommendation, and its focus indicator is the way it is because of a failure that [the gate](gate.md#an-example) found in its first draft.
 
-**Check the file with a tool that reads the format.** A JSON parser shows only that it is JSON. Section 3.4 of the Format Module names two translation tools as examples, Style Dictionary and Terrazzo. Both files here were checked with the second, version 2.11.0, which reported no error. A tool's silence is not the format's approval, though. With its settings as installed, that version stopped at a reference to a missing token and at a duration in an unknown unit, and it passed three files that the format forbids: a token with no type, a dimension in `em`, and a name with a full stop in it. So read the table above as well as running the tool. Neither tool is part of this skill or needed by it. Use whichever the project already has, and where it has none say that the file was not checked.
+**Check the file with a tool that reads the format.** A JSON parser shows only that it is JSON. From version 0.5.0 the command of [`ui-ux-reference`](../../ui-ux-reference/SKILL.md) holds a file to the rules in the table above and to those of each type, and names the section for every error:
+
+```sh
+stratum-uiux tokens brand.tokens.json
+```
+
+It exits 0 when it found no error, 1 when it found one, and 2 when it could not check. It does not read two parts of the format, `$extends` and JSON Pointer references with `$ref`, and refuses a file that has either, so for such a file use another tool. `stratum-uiux tokens --help` has its limits.
+
+Section 3.4 of the Format Module names two translation tools as examples, Style Dictionary and Terrazzo. Both files here were checked with the second, version 2.11.0, which reported no error, and later with `stratum-uiux` 0.5.0, which reported none either. A tool's silence is not the format's approval, though. With its settings as installed, that version stopped at a reference to a missing token and at a duration in an unknown unit, and it passed three files that the format forbids: a token with no type, a dimension in `em`, and a name with a full stop in it. `stratum-uiux tokens` reports all three as errors. So read the table above as well as running a tool. None of the three is needed by this skill. Use the one the project already has beside the command above, and where there is neither say that the file was not checked.
 
 **What the format does not hold.** It has no field for which colour may sit on which, for the contrast a pair must reach, or for who agreed to a value. Put the rule of use in `$description`, keep the pairs in the list that [the gate](gate.md#the-pairs) measures, and keep agreement in [the decision record](decisions.md#the-record).
 

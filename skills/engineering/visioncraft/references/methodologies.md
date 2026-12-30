@@ -53,6 +53,32 @@ When you apply a recommendation under a general instruction, record it as that.
 Never write it as the owner's ruling; the owner must be able to see what they
 actually decided.
 
+## Written-out steps before code
+
+Write the steps down before the code where the order of events is what can go
+wrong: a retry, a migration, a protocol, two writers, anything that can stop
+half-way. A change with one branch and one call does not need it.
+
+1. Name what comes in, what goes out and what is stored in between. For each
+   step say what it reads, what it changes and what happens if it fails there.
+2. Say how every loop, wait and retry ends, and what is true each time round.
+3. Include the awkward inputs: none, the largest allowed, the same request
+   twice, and one that arrives after the work was abandoned.
+4. Play two cases through by hand, writing the state after each step. One is
+   ordinary. Choose the other to break the plan.
+5. Say what grows with the input: the work, the memory and the calls to anything
+   outside.
+
+The steps are ready when both cases finish where the requirement says, each
+failure has a step that deals with it, and no step hides a question nobody has
+answered. If a case ends elsewhere, mend the steps or go back to the
+requirement. Starting to code does not settle which of the two is wrong.
+
+A case played by hand shows that the plan agrees with itself, not that the
+program works. Make the two cases the first tests. Keep the written steps only
+while they say something the code does not. Where a way that was not taken
+affects a public interface, put it and the reason in the decision record.
+
 ## TDD and BDD
 
 Choose a behavioural seam. In the red phase, observe failure for the expected

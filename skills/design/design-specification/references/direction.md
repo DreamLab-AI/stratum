@@ -45,9 +45,42 @@ Make two or three candidates that differ in something nameable, as [showing opti
 - **Shape.** Square or rounded controls, lines or filled areas to separate things.
 - **Motion.** None beyond state changes, or transitions between views. Every candidate with motion says what it does when the reader asks for less.
 
+### When the candidates come out alike
+
+Three candidates that differ by a shade are one candidate. Three ways out, in the order to try them:
+
+**Treat the product as another object.** Ask what it would be if it were not an interface, and what that object does well for the same need. Take its way of organising things and leave its looks behind.
+
+| If it were | Take from it |
+|---|---|
+| a timetable | One order that everybody can predict, and alignment doing the work of lines |
+| a field guide | The same few facts about each thing in the same place, so that two can be compared |
+| a poster | One thing seen from a distance, and the rest for those who come closer |
+| a recipe card | What is needed first, then numbered steps, readable at arm's length with the hands full |
+| an instrument panel | Fixed positions, a reading known by where it is, silence while all is well |
+| a letter | One voice, one column, no furniture |
+| a museum label | A few words beside the thing itself, with the thing much larger |
+
+Choose the object for the task and not for its charm: a recipe card suits a procedure and does not suit a search. Name it in the description of the candidate, so that the owner can say whether it fits. If the result looks like a picture of the object, too much was taken.
+
+**Go to one end.** Each difference in the list above is a line with two ends. A candidate that sits in the middle of every line is what everybody has already, and choosing between two of those teaches nothing. Give each candidate one line on which it goes as far as the task and the gate allow, say which, and keep the other lines quiet so that the one can be seen. The owner may well choose something nearer the middle afterwards, and will then know why. A tool that is used all day usually earns its one end in density and not in decoration.
+
+**Take a look the catalogue does not have.** Four that were searched for in its style table on 30 December 2026 have no row of their own. The descriptions are this skill's, in general terms, and the last column is what the gate has to be asked about first.
+
+| Look | What makes it | Ask the gate about |
+|---|---|---|
+| Art deco | Symmetry, stepped and fanned geometry, fine metallic lines on a deep ground, tall capitals | The fine lines, where they carry meaning (1.4.11). Long text in capitals, which is a matter of reading and not of a criterion |
+| Against the grid | Things overlap, turn or leave the column on purpose, and size does the ordering | Whether the keyboard still moves through it in the order of meaning (2.4.3), and whether the source has that order too. What it becomes at 320 CSS pixels (1.4.10) |
+| Storybook | A drawn picture carries the page, with lettering of its own and uneven, warm colour | Text drawn into the picture (1.1.1). Text over the picture, whose contrast cannot be computed from two colours |
+| Nordic calm | A great deal of empty space, few and pale natural colours, one weight of type, photographs of materials | Pale text on a pale ground (1.4.3), and the edges of inputs (1.4.11). How far apart the empty space puts a label and its field |
+
+A look is a starting point for tokens, like a row of the catalogue. It names no designer to imitate: a living person's style is not a property to be specified, and "in the manner of" tells a builder nothing that a token can hold.
+
 Write each candidate as a token file from the start, in the form of [`examples/brand.tokens.json`](../examples/brand.tokens.json). A candidate that exists only as a picture has to be reverse-engineered by whoever builds it, and its pairs cannot be measured.
 
 ## Putting them through the gate
+
+What the product is met on may settle some of this already: [surfaces](surfaces.md) has the decisions that a dashboard, a phone, a deck and an email each need.
 
 Before anyone sees a candidate, list its pairs and measure them as [the gate](gate.md#the-pairs) describes, and read its sizes, focus indicator and motion against the table there. Repair what fails or drop the candidate. The owner is then choosing among candidates that can all be built accessibly, and the choice can be about what they are choosing.
 

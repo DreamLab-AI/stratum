@@ -8,7 +8,8 @@
 #
 # action      keep | adapt (carried, with a "Running in Stratum" note) |
 #             overlay (only a project replacement may supply this name) |
-#             merge (dropped; `merge_into` covers it) | drop (not carried)
+#             merge (not carried: the skill or overlay slot that
+#             `merge_into` names covers it) | drop (not carried)
 # class       prompt | toolchain | sidecar | agentbox
 # commands    executables that must resolve on PATH
 # sidecars    logical sidecar names (the node's sidecars.toml maps them)
@@ -124,9 +125,10 @@ notes = "Use the project brand workflow and authorised preview checks. Named ben
 
 [[skill]]
 name = "bencium-creative"
-action = "overlay"
+action = "merge"
+merge_into = "design-specification"
 class = "prompt"
-notes = "Use the project web and design workflow."
+notes = "The part on choosing a visual direction is in design-specification since 30 December 2026. ui-ux-reference has the catalogue of styles."
 
 [[skill]]
 name = "bhil-methodology"
@@ -660,9 +662,10 @@ notes = "Project workflow for explicit member vaults. Remote graph access is sep
 
 [[skill]]
 name = "open-design"
-action = "overlay"
+action = "merge"
+merge_into = "design-specification"
 class = "prompt"
-notes = "Use the project design library and optional local scanner and private measurements."
+notes = "Its layouts by surface are in design-specification and its critique in design-audit since 30 December 2026. ui-ux-reference has the catalogue of styles. No library of brand descriptions is carried."
 
 [[skill]]
 name = "paper-orchestra"
@@ -860,9 +863,10 @@ notes = "Project supplies a replicated local evaluator and Dream review exports.
 
 [[skill]]
 name = "sparc-methodology"
-action = "overlay"
+action = "merge"
+merge_into = "visioncraft"
 class = "prompt"
-notes = "Use the project five-phase development procedure with explicit session handoffs and independent review when required."
+notes = "Its written-out steps before code, its roles and its handover are in visioncraft since 30 December 2026. prd2build and bhil-methodology cover the planning."
 
 [[skill]]
 name = "spark-scene"
