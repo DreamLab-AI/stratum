@@ -42,7 +42,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::cite::cite_uses;
-use super::tex::{matching_brace, strip_comment, Paper};
+use super::tex::{matching_brace, strip_comment, Paper, Skip};
 use super::unread::{one_line, Unread};
 
 /// Default arXiv abstract limit in characters.
@@ -656,7 +656,14 @@ pub fn run(opts: &Options) -> Result<Report, String> {
         c.add(
             Severity::Error,
             "input-missing",
-            format!("\\input/\\include target not found: {m}"),
+            format!(
+                "\\input/\\include target not found: {}{}",
+                m.name,
+                match m.why {
+                    Skip::Cycle | Skip::TooDeep => " (include cycle or depth limit)",
+                    _ => "",
+                }
+            ),
             None,
         );
     }

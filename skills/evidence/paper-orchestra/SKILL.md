@@ -25,13 +25,18 @@ stratum-papers claim-evidence --paper draft/main.tex --log experimental_log.md -
 ```
 
 1. Resolve every missing citation key. A matching key says nothing about
-   whether the source supports the claim. Read the cited passage. If a TeX
-   include was skipped, restore it or mark the review incomplete.
+   whether the source supports the claim. Read the cited passage.
 2. Review author and contact matches, including comments. Keep legitimate
    attribution. Check for unintended disclosures manually even on a clean run.
 3. Compare each flagged number with the experimental record. Record the
    source, units and rounding. Leave unsupported results unresolved. For a
    results ledger use `--ledger ledger.json` in place of the log option.
+
+Each of the three exits 2 when an `\input` or `\include` file is missing or cannot
+be read, and names it. The findings then cover only the rest. Restore the file,
+or comment out its line if it is not written yet, and run the check again. A file
+outside the draft's directory is never read and only gives a warning: mark the
+review incomplete.
 
 For a new study, `stratum-papers init --out study` creates a workspace.
 Fill in `study/inputs/idea.md` and `study/inputs/experimental_log.md` before

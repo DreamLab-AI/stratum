@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::{ArgGroup, Parser, Subcommand};
 
 use stratum_papers::paper_orchestra::json_util::{to_pretty, write_atomic};
-use stratum_papers::paper_orchestra::tex::Paper;
+use stratum_papers::paper_orchestra::tex::{Paper, Skip, Skipped};
 use stratum_papers::paper_orchestra::{
     anti_leakage, citations, claim_evidence, concession, outline, preflight, reverse_outline,
     scoring, verify_refs, worklog, workspace,
@@ -73,12 +73,16 @@ enum Cmd {
         /// Path to outline.json.
         outline: PathBuf,
     },
-    /// Grep a paper for leaked emails, affiliations and author lists. Exit 0 clean, 1 leaks.
+    /// Grep a paper for leaked emails, affiliations and author lists. Exit 0 clean, 1 leaks, 2 not all read.
+    ///
+    /// An \input or \include file that is missing or cannot be read exits 2.
     AntiLeakage {
         /// A .tex file or a directory.
         paper: PathBuf,
     },
-    /// Check quantitative claims against an experimental log or a results ledger.
+    /// Check quantitative claims against an experimental log or a results ledger. Exit 0 ok, 1 needs evidence, 2 errors.
+    ///
+    /// An \input or \include file that is missing or cannot be read is an error.
     #[command(group(ArgGroup::new("evidence").required(true).multiple(false)))]
     ClaimEvidence {
         /// A .tex file or a directory.
@@ -100,7 +104,9 @@ enum Cmd {
         #[arg(long)]
         out_md: Option<PathBuf>,
     },
-    /// Check every cited key resolves to a bib entry. Exit 0 ok, 1 orphans.
+    /// Check every cited key resolves to a bib entry. Exit 0 ok, 1 orphans, 2 not all read.
+    ///
+    /// An \input or \include file that is missing or cannot be read exits 2.
     OrphanCites {
         /// A .tex file or a directory.
         paper: PathBuf,
@@ -108,6 +114,9 @@ enum Cmd {
         bib: PathBuf,
     },
     /// Enforce the citation-pool integration threshold. Exit 0 ok, 1 below threshold.
+    ///
+    /// An \input or \include file that is missing or cannot be read only warns:
+    /// its text could add citations and not take any away.
     CitationCoverage {
         /// A .tex file or a directory.
         #[arg(long)]
@@ -138,6 +147,9 @@ enum Cmd {
         json: Option<PathBuf>,
     },
     /// Build a reverse outline (one topic sentence per paragraph) with structural flags.
+    ///
+    /// An \input or \include file that is missing or cannot be read exits 2, with
+    /// or without --strict. The outline of the rest is written and says so.
     ReverseOutline {
         /// A .tex file or a directory.
         #[arg(long)]
@@ -303,16 +315,81 @@ fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     write_atomic(path, &s).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Loads a paper and warns about every include that was missing or refused, so
-/// no gate silently passes over text it never read.
+/// Loads a paper and warns about every include that was not followed.
 fn load_paper(p: &Path) -> Result<Paper, String> {
     let paper = Paper::load(p).map_err(|e| e.to_string())?;
-    for m in &paper.missing {
-        errln!(
-            "WARN: \\input/\\include target not found or refused: {m} (its text was not checked)"
-        );
-    }
+    warn_skipped(&paper.missing);
     Ok(paper)
+}
+
+fn warn_skipped<'a>(skipped: impl IntoIterator<Item = &'a Skipped>) {
+    for m in skipped {
+        let text = match m.why {
+            Skip::Cycle => "checked once",
+            _ => "not checked",
+        };
+        errln!("WARN: \\input/\\include not followed: {m} (its text was {text})");
+    }
+}
+
+/// The includes whose text a gate should have checked and could not.
+struct Gaps(Vec<String>);
+
+/// Loads a paper for a gate that must not pass over text it never read. Only
+/// the includes that do not count as a gap are warned about here:
+/// [`Gaps::judge`] names the others.
+fn load_gate(p: &Path) -> Result<(Paper, Gaps), String> {
+    let paper = Paper::load(p).map_err(|e| e.to_string())?;
+    warn_skipped(paper.missing.iter().filter(|m| !m.is_gap()));
+    let gaps = paper.missing.iter().filter(|m| m.is_gap());
+    let gaps = Gaps(gaps.map(Skipped::to_string).collect());
+    Ok((paper, gaps))
+}
+
+impl Gaps {
+    /// The exit status of a gate that found `code`: 2 or higher with a gap.
+    fn judge(&self, code: i32) -> Outcome {
+        if self.0.is_empty() {
+            return Ok(code);
+        }
+        Err((
+            code.max(2),
+            format!(
+                "not all of the paper was checked, so this is not a pass. Not read:\n  - {}\n\
+                 Add or repair each file, or comment out its line while it is not written.",
+                self.0.join("\n  - ")
+            ),
+        ))
+    }
+
+    /// `whole` when everything was read, else `part`.
+    fn say<'a>(&self, whole: &'a str, part: &'a str) -> &'a str {
+        if self.0.is_empty() {
+            whole
+        } else {
+            part
+        }
+    }
+
+    /// Marks a Markdown report that covers only part of the paper.
+    fn mark(&self, report: String) -> String {
+        if self.0.is_empty() {
+            return report;
+        }
+        format!(
+            "**Incomplete: not all of the paper was read.** Not read:\n\n- {}\n\n{report}",
+            self.0.join("\n- ")
+        )
+    }
+}
+
+/// A JSON report, with the includes that were not read if there are any.
+#[derive(serde::Serialize)]
+struct Marked<'a, T> {
+    #[serde(flatten)]
+    report: &'a T,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    not_read: &'a [String],
 }
 
 /// Exit code for a command-line usage error (`EX_USAGE`): distinct from every
@@ -476,18 +553,19 @@ fn run(cmd: Cmd) -> Outcome {
         }
 
         Cmd::AntiLeakage { paper } => {
-            let p = load_paper(&paper).map_err(fail(2))?;
+            let (p, gaps) = load_gate(&paper).map_err(fail(2))?;
             let leaks = anti_leakage::find_leaks(&p.raw_text());
             if leaks.is_empty() {
-                outln!("OK: no anti-leakage violations in {}", paper.display()).map_err(lost(2))?;
-                return Ok(0);
+                let said = gaps.say("OK: no", "In the part that was read: no");
+                outln!("{said} anti-leakage violations in {}", paper.display()).map_err(lost(2))?;
+                return gaps.judge(0);
             }
             errln!("FAIL: anti-leakage violations in {}:", paper.display());
             for l in &leaks {
                 errln!("  {l}");
             }
             errln!("Review these matches privately for unintended disclosures.");
-            Ok(1)
+            gaps.judge(1)
         }
 
         Cmd::ClaimEvidence {
@@ -498,14 +576,18 @@ fn run(cmd: Cmd) -> Outcome {
             out,
             out_md,
         } => {
-            let p = load_paper(&paper).map_err(fail(2))?;
+            let (p, gaps) = load_gate(&paper).map_err(fail(2))?;
             if let Some(log) = log {
                 let log_text = read(&log).map_err(fail(2))?;
                 let report = claim_evidence::check_against_log(p.text(), &log_text);
-                write_json(&out, &report).map_err(fail(2))?;
+                let marked = Marked {
+                    report: &report,
+                    not_read: &gaps.0,
+                };
+                write_json(&out, &marked).map_err(fail(2))?;
                 if let Some(md) = out_md {
-                    write_atomic(&md, &claim_evidence::render_claim_map(&report))
-                        .map_err(fail(2))?;
+                    let text = gaps.mark(claim_evidence::render_claim_map(&report));
+                    write_atomic(&md, &text).map_err(fail(2))?;
                 }
                 let s = &report.summary;
                 outln!("Claim-evidence gate: {} claims extracted", s.total).map_err(lost(2))?;
@@ -517,9 +599,10 @@ fn run(cmd: Cmd) -> Outcome {
                 )
                 .map_err(lost(2))?;
                 if report.unsupported.is_empty() {
-                    outln!("PASS — all extracted claims are corroborated by experimental_log.md")
+                    let said = gaps.say("PASS — all", "In the part that was read: all");
+                    outln!("{said} extracted claims are corroborated by experimental_log.md")
                         .map_err(lost(2))?;
-                    return Ok(0);
+                    return gaps.judge(0);
                 }
                 outln!("\nNEEDS EVIDENCE (not found in experimental_log.md):").map_err(lost(2))?;
                 for i in &report.unsupported {
@@ -531,16 +614,20 @@ fn run(cmd: Cmd) -> Outcome {
                 )
                 .map_err(lost(2))?;
                 outln!("Full report: {}", out.display()).map_err(lost(2))?;
-                Ok(1)
+                gaps.judge(1)
             } else {
                 let ledger_path = ledger.expect("clap guarantees --log or --ledger");
                 let ledger = claim_evidence::Ledger::parse(&read(&ledger_path).map_err(fail(2))?)
                     .map_err(fail(2))?;
                 let r = claim_evidence::check_against_ledger(&p, &ledger, &macro_name);
-                write_json(&out, &r).map_err(fail(2))?;
+                let marked = Marked {
+                    report: &r,
+                    not_read: &gaps.0,
+                };
+                write_json(&out, &marked).map_err(fail(2))?;
                 if let Some(md) = out_md {
-                    write_atomic(&md, &claim_evidence::render_ledger_markdown(&r))
-                        .map_err(fail(2))?;
+                    let text = gaps.mark(claim_evidence::render_ledger_markdown(&r));
+                    write_atomic(&md, &text).map_err(fail(2))?;
                 }
                 let s = &r.summary;
                 outln!(
@@ -575,16 +662,17 @@ fn run(cmd: Cmd) -> Outcome {
                     .map_err(lost(2))?;
                 }
                 outln!("Full report: {}", out.display()).map_err(lost(2))?;
-                Ok(r.exit_code())
+                gaps.judge(r.exit_code())
             }
         }
 
         Cmd::OrphanCites { paper, bib } => {
-            let p = load_paper(&paper).map_err(fail(2))?;
+            let (p, gaps) = load_gate(&paper).map_err(fail(2))?;
             let bib_text = read(&bib).map_err(fail(2))?;
             let r = citations::orphan_report(p.text(), &bib_text);
             if r.bib_entries == 0 {
-                return Err((1, format!("no @entry keys found in {}", bib.display())));
+                errln!("ERROR: no @entry keys found in {}", bib.display());
+                return gaps.judge(1);
             }
             outln!(
                 "{} has {} entries; {} cites {} unique keys",
@@ -609,8 +697,9 @@ fn run(cmd: Cmd) -> Outcome {
                 .map_err(lost(2))?;
             }
             if r.orphans.is_empty() {
-                outln!("OK: no orphan cite keys").map_err(lost(2))?;
-                return Ok(0);
+                let said = gaps.say("OK: no", "In the part that was read: no");
+                outln!("{said} orphan cite keys").map_err(lost(2))?;
+                return gaps.judge(0);
             }
             errln!(
                 "\nFAIL: {} orphan \\cite key(s) (not in {}):",
@@ -620,7 +709,7 @@ fn run(cmd: Cmd) -> Outcome {
             for k in &r.orphans {
                 errln!("  - {k}");
             }
-            Ok(1)
+            gaps.judge(1)
         }
 
         Cmd::CitationCoverage {
@@ -689,11 +778,16 @@ fn run(cmd: Cmd) -> Outcome {
             max_words,
             strict,
         } => {
-            let p = load_paper(&paper).map_err(fail(2))?;
+            let (p, gaps) = load_gate(&paper).map_err(fail(2))?;
             let o = reverse_outline::build_outline(p.text(), max_sentences, max_words);
-            write_atomic(&out, &reverse_outline::render_markdown(&o)).map_err(fail(2))?;
+            let text = gaps.mark(reverse_outline::render_markdown(&o));
+            write_atomic(&out, &text).map_err(fail(2))?;
             if let Some(j) = json {
-                write_json(&j, &serde_json::json!({ "sections": o })).map_err(fail(2))?;
+                let marked = Marked {
+                    report: &serde_json::json!({ "sections": o }),
+                    not_read: &gaps.0,
+                };
+                write_json(&j, &marked).map_err(fail(2))?;
             }
             let total: usize = o.iter().map(|s| s.paragraphs.len()).sum();
             outln!(
@@ -704,12 +798,13 @@ fn run(cmd: Cmd) -> Outcome {
             .map_err(lost(2))?;
             let counts = reverse_outline::flag_counts(&o);
             if counts.is_empty() {
-                outln!("  no structural flags").map_err(lost(2))?;
+                let said = gaps.say("", " in the part that was read");
+                outln!("  no structural flags{said}").map_err(lost(2))?;
             }
             for (name, n) in &counts {
                 outln!("  {name}: {n}").map_err(lost(2))?;
             }
-            Ok(i32::from(strict && !counts.is_empty()))
+            gaps.judge(i32::from(strict && !counts.is_empty()))
         }
 
         Cmd::ScoreDelta {
