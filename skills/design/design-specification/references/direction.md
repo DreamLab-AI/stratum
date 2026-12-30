@@ -70,7 +70,7 @@ Choose the object for the task and not for its charm: a recipe card suits a proc
 | Look | What makes it | Ask the gate about |
 |---|---|---|
 | Art deco | Symmetry, stepped and fanned geometry, fine metallic lines on a deep ground, tall capitals | The fine lines, where they carry meaning (1.4.11). Long text in capitals, which is a matter of reading and not of a criterion |
-| Against the grid | Things overlap, turn or leave the column on purpose, and size does the ordering | Whether the order in the source and of the focus is still the order of meaning (2.4.3). What it becomes at 320 CSS pixels (1.4.10) |
+| Against the grid | Things overlap, turn or leave the column on purpose, and size does the ordering | Whether the keyboard still moves through it in the order of meaning (2.4.3), and whether the source has that order too. What it becomes at 320 CSS pixels (1.4.10) |
 | Storybook | A drawn picture carries the page, with lettering of its own and uneven, warm colour | Text drawn into the picture (1.1.1). Text over the picture, whose contrast cannot be computed from two colours |
 | Nordic calm | A great deal of empty space, few and pale natural colours, one weight of type, photographs of materials | Pale text on a pale ground (1.4.3), and the edges of inputs (1.4.11). How far apart the empty space puts a label and its field |
 
