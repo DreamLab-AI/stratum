@@ -62,3 +62,5 @@ repository's CI. On 29 December 2026 five packages in Cargo.lock (serde
 and its two parts, serde_json, pin-project-lite) moved to compatible
 releases, and the workspace's tests passed again (498). Later that day,
 with calamine 0.41.0 and seven new tests of workbooks, 505 passed.
+On 30 December 2026, with a limit on the number and length of the
+warnings and one more test, 506 passed.
