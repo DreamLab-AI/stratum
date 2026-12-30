@@ -52,6 +52,36 @@ independence credit. Same-family advice is useful and is labelled as such.
 - Recheck a sample of what helpers report, starting with the claims you will act
   on, and mark the rest as unchecked.
 
+### What each part returns
+
+Divide a change by what has to come back, not by job titles. One agent may hold
+several parts of a modest change, but a builder's look at its own work is not
+the review.
+
+| Part | Comes back with |
+|---|---|
+| Requirement | Numbered statements, what is out of scope, and for each a case that would show it broken |
+| Design | The interfaces and what each does on failure, the ways not taken, and the decisions still open and whose they are |
+| Build | The diff at a named revision, the commands run with their output, and what was left undone |
+| Test | The cases run and their results, the control that shows the test can fail, and what was not reached |
+| Review | A report as described under independent review |
+| Coordination | Who owns which files, and which results were accepted at which revision |
+
+### Handing work over
+
+Send: the numbers of the requirements concerned, the revision, the files the next
+agent may change and the actions it may take, what was observed (the command and
+its output, not a summary of them), what is unfinished, and the one question to
+answer next.
+
+On getting it back, before building on it: see that the revision is the one
+named, read the diff and check that it stays within the files agreed, and rerun
+the checks that the claim depends on.
+
+Before repeating a step that acts outside the repository, such as a message, a
+payment or a release, find out what the first attempt did. No answer is not the
+same as no effect.
+
 An advisor is most useful before a difficult interface decision, after two
 failed repairs and over the final diff. If none is available, reassess the
 hypothesis yourself and report any required review as unmet.

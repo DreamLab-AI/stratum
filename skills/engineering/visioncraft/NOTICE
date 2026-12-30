@@ -44,7 +44,9 @@ Added whole:
 
   - references/participants.md, on commissioning and writing an
     independent review and on running several agents. It replaces the
-    tag's references/roles.md.
+    tag's references/roles.md. Its sections "What each part returns"
+    and "Handing work over" were added on 30 December 2026 (see "SPARC"
+    below).
   - references/proving.md, on showing that a fix, guard, state machine,
     bound or cross-repository contract holds.
   - references/release.md, on what to know before a branch becomes
@@ -92,7 +94,9 @@ Changed:
   - references/evaluation.md: one sentence on target harnesses reworded.
   - references/methodologies.md: a paragraph on optional index tools is
     replaced by one on treating a status as a claim and on recording a
-    recommendation as a recommendation.
+    recommendation as a recommendation. On 30 December 2026 the section
+    "Written-out steps before code" was added (see "SPARC" below), with
+    a row for it in the guide.
   - references/quality-gates.md: a row for documentation currency;
     pointers to proving.md and release.md; two sentences on mutation
     testing and defect prediction replaced; the plan limits are
@@ -142,6 +146,36 @@ What was removed or replaced for publication
     followed an example in one of those books.
   - The closing paragraph of references/rust/NOTICE.md, replaced by the
     list of differences.
+
+SPARC
+-----
+
+SPARC is a method in five phases: specification, pseudocode,
+architecture, refinement, completion. The earliest text we found under
+that name is a public gist of the GitHub account `ruvnet` of 6 October
+2024. A skill for it is in the same account's repository:
+
+    https://gist.github.com/ruvnet/27ee9b1dc01eec69bc270e2861aa2c05
+    https://github.com/ruvnet/claude-flow (now ruvnet/ruflo)
+    .claude/skills/sparc-methodology/SKILL.md at commit
+    94a80842e752cd9f782e18eb2db922b05388ada0 (20 October 2025)
+    MIT License, Copyright (c) 2025 rUv
+
+On 30 December 2026 the repository's owner decided that what a later
+skill of that name had and this one lacked goes in here: pseudocode as a
+step of its own with a check at its end, a table of what each role hands
+back, and what a handover holds. The owner stated that the authors are
+colleagues and that the work is open source. That is the owner's
+statement. It names no author, and the author of the later skill's
+sentences is not recorded, so no sentence of it was taken. The three
+passages are ideas in new words: they share no run of five words with
+that skill, with the file at the commit above or with the gist. They are
+under this directory's two licences.
+
+Left out: the five phases as a fixed sequence, because the guide scales
+its steps to the risk; the other phases, which references/edd.md,
+references/methodologies.md and the skill `prd2build` cover; and a table
+of seventeen roles, of which six parts remain.
 
 Third-party material
 --------------------
@@ -218,6 +252,7 @@ Not checked
 
   - The method has not been measured. references/evaluation.md is a
     procedure, and the skill claims no improvement from following it.
+  - The passages added on 30 December 2026 have not been tried on a task.
   - The `visioncraft` program was not installed or run for this
     publication. The three plan limits in references/quality-gates.md
     were read in its source at the tag.

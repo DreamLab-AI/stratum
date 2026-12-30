@@ -38,6 +38,7 @@ holds them.
 | Several writers, validators or routes may disagree | [Diagram diagnosis](references/diagram-diagnosis.md) |
 | Rust is changing where authored diagram topics describe it, or unfamiliar Rust needs a structural read | [Sealmap sense-check and documentation](references/sealmap.md) |
 | Architecture or domain boundaries need a decision | [DDD, ADR and TDD](references/methodologies.md) |
+| The order of steps, retries or a half-finished run is the risk | [Written-out steps before code](references/methodologies.md#written-out-steps-before-code) |
 | Specifications, prompts and delivery need lineage | [Traceability](references/traceability.md) |
 | An audit or reviewer supplied findings | [Review evidence](references/review-evidence.md) |
 | A fix, guard, stateful rule or stated limit must be shown to hold | [Proving a change](references/proving.md) |
