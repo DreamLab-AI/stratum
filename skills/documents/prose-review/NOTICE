@@ -74,12 +74,15 @@ are ordinary usage.
 A program that is named and not carried
 ---------------------------------------
 
-slop-scan is one program of the prose-sanitiser package, version 0.1.7,
-"MIT OR Apache-2.0", from the organisation that publishes this repository.
+slop-scan is one program of the prose-sanitiser package, version 0.1.8,
+from the organisation that publishes this repository. Its crates.io entry
+gives the licence "(MIT OR Apache-2.0) AND MIT". The library that holds its
+rules, prose-sanitiser-slop, is "(MIT OR Apache-2.0) AND Apache-2.0". The
+package's own NOTICE names the other projects concerned.
 
-    https://crates.io/crates/prose-sanitiser/0.1.7
+    https://crates.io/crates/prose-sanitiser/0.1.8
     https://github.com/DreamLab-AI/prose-sanitiser
-    tag v0.1.7, commit 37d8ea6a08e943597ea16815ef2b46d698fa9fc4
+    tag v0.1.8, commit 09daddd1daeb3edc50707a8589f3dd65c47d6c3f
 
 Nothing of it is here. references/slop-scan.md quotes one phrase and four
 figures from the README of its prose-sanitiser-slop crate at that commit.
@@ -88,9 +91,10 @@ The skill works without the program.
 Checked, and not checked
 ------------------------
 
-On 29 December 2026 the program was installed on Linux x86-64 with the
-line the skill prints, and each command shown was run on small made-up
-files, with the exit statuses given in references/slop-scan.md.
+On 30 December 2026 version 0.1.8 of the program was installed on Linux
+x86-64 with the line the skill prints, and each command shown was run on
+small made-up files, with the exit statuses given in
+references/slop-scan.md. The same had been done with 0.1.7 the day before.
 
 The method has not been tried on a real manuscript, and the routing cases
 in evals/evals.json have not been run with an assistant.
