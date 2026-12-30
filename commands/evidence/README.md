@@ -21,6 +21,8 @@ See the [walkthrough](../../skills/engineering/bhil-methodology/SKILL.md) for an
 
 `check` scans numbered Markdown files under the root. It validates YAML identities, dates, statuses, required references, task dependency order and selected sections. It emits JSON with the document count, task order and warnings on a structurally valid tree. Strict mode fails on warnings. Draft generation deliberately produces review work, including backlink updates. Check body text and approval evidence manually. The tool cannot infer completion from prose or verify deployment. Prompt evaluation templates require a project-specific provider and fixtures before use.
 
+`check` and `new` refuse a planning file whose front matter is over 16 KiB, or has an alias (`*name`) of an anchor (`&name`), before they parse it. The message gives the file and the size or the name, and the exit status is 1, as for any bad file. Without this a file of a few kilobytes could take several gigabytes of memory. A `&name` and a `*name` with the same name count in a quoted text or a comment too. The body has no limit.
+
 ## Experiment records
 
 Use a dedicated journal in a writable checkout. Each successful run stores a UTC timestamp, input digest, Git revision, label, individual samples and median. The journal header includes the configuration, working directory and command digest. Each call supplies its command explicitly. No command is executed from the journal. Keep the benchmark, fixtures and environment stable. Use a fresh journal for a changed contract.

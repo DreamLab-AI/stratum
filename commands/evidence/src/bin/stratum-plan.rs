@@ -125,6 +125,42 @@ struct Doc {
     path: PathBuf,
 }
 type Graph = BTreeMap<String, Doc>;
+
+/// The most bytes of front matter that are parsed: ten times the largest in this repository.
+/// The time to refuse deep nesting grows with the square of the size.
+const FRONT_MATTER: usize = 16 * 1024;
+
+/// The names after a sign: `&` before an anchor, `*` before an alias. Some of these may be inside
+/// a quoted text. A sign after a letter, a digit or one of `*_-./` is always part of a text.
+fn names(yaml: &str, sign: char) -> BTreeSet<&str> {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    yaml.match_indices(sign)
+        .filter(|(at, _)| {
+            let before = yaml[..*at].chars().next_back();
+            !before.is_some_and(|c| name(c) || matches!(c, '*' | '.' | '/'))
+        })
+        .map(|(at, _)| {
+            let rest = &yaml[at + 1..];
+            &rest[..rest.find(|c| !name(c)).unwrap_or(rest.len())]
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Refuse front matter that could take long to parse, before it is parsed.
+fn bounded(yaml: &str, path: &Path) -> Result<()> {
+    let path = path.display();
+    let size = yaml.len();
+    ensure!(
+        size <= FRONT_MATTER,
+        "{path}: front matter has {size} bytes, over the limit of {FRONT_MATTER}"
+    );
+    if let Some(name) = names(yaml, '&').intersection(&names(yaml, '*')).next() {
+        bail!("{path}: front matter has an anchor `&{name}` and its alias `*{name}`; write the value out in each place");
+    }
+    Ok(())
+}
+
 fn read_docs(root: &Path, docs: &mut Graph) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -149,6 +185,7 @@ fn read_docs(root: &Path, docs: &mut Graph) -> Result<()> {
             .strip_prefix("---\n")
             .and_then(|s| s.split_once("\n---\n"))
             .with_context(|| format!("missing frontmatter in {}", path.display()))?;
+        bounded(yaml, &path)?;
         let meta: Value =
             serde_yaml_ng::from_str(yaml).with_context(|| path.display().to_string())?;
         let id = meta["id"].as_str().context("missing id")?.to_owned();
@@ -505,12 +542,12 @@ fn main() -> Result<()> {
             && !folder.is_symlink(),
         "invalid planning directory"
     );
+    let file = folder.join(format!("{id}.md"));
+    let yaml = serde_yaml_ng::to_string(&v)?;
+    bounded(yaml.trim_end(), &file)?;
     write_new(
-        &folder.join(format!("{id}.md")),
-        &format!(
-            "---\n{}---\n\n# {id} {title}\n\n<!-- DRAFT -->\n\n{body}",
-            serde_yaml_ng::to_string(&v)?
-        ),
+        &file,
+        &format!("---\n{yaml}---\n\n# {id} {title}\n\n<!-- DRAFT -->\n\n{body}"),
     )?;
     outln!("{id}")?;
     Ok(())
