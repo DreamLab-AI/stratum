@@ -105,6 +105,17 @@ What it does not change, and the instance file still needs: `stratum-instance` r
 
 A work command on a pods-only node gets the node's existing refusal; the client does not yet add a line saying the node runs the pods-only profile.
 
+### Systemscape graphics
+
+Both x86-64 workspace images pin the static Systemscape 0.6.0 release by
+SHA-256. Workhorse installs it outside the Nix toolchain. The slim bundle
+needs curl and GitHub release access unless you supply `SYSTEMSCAPE_BIN`
+or a local `SYSTEMSCAPE_SHA256` pin. Set both to use a verified offline copy.
+The three monitor tabs request TGK on first focus. The terminal needs Kitty
+graphics, true colour and tmux passthrough. Unsupported terminals fall back
+to ANSI. Set `SYSTEMSCAPE_RENDERER=ansi` in the launch environment to skip
+probing. Use `systemscape --renderers` to check the installed binary.
+
 ### The slim harness image (`Dockerfile.workspace.harnesses`)
 
 This image carries the four coding harnesses, the two monitoring TUIs, `stratum-ws-bridge` and `stratum-sessions`. (The workhorse image, below, is built differently.) It is built from a staged context, not from the repository root. The harness binaries come from the build host (an explicit path per tool, else its `PATH`): they are not fetched by version and checksum, so the build host is part of what you trust. The bundle records what it took (below), and you can pin each binary's sha256.
@@ -1477,7 +1488,7 @@ A node that federates through a LAN relay of its own runs `stratum-relay`, a hos
 
 `systemscape --federation /run/telemetry` (tab 3 of a workspace) shows the hardware of every federated node, and the runner mounts the host's telemetry directory there read-only when `STRATUM_WORKSPACE_TELEMETRY_DIR` is set. `stratum-telemetry` keeps that directory filled, and sends nothing while nobody is looking:
 
-- **Demand.** systemscape 0.5.1 reads `<host>.json` every two seconds while its tmux window is on screen, and not at all otherwise. The daemon watches the directory with inotify, which sees opens made through the workspace's bind mount. A read in the last 60 s means someone is watching.
+- **Demand.** systemscape 0.6.0 reads `<host>.json` every two seconds while its tmux window is on screen, and not at all otherwise. The daemon watches the directory with inotify, which sees opens made through the workspace's bind mount. A read in the last 60 s means someone is watching.
 - **Want.** While someone watches, the daemon sends each peer `STRATUM_TELEMETRY_WANT:<name>:{"v":1,"since":T}` every two minutes, where `T` is the newest recorded slot it holds for that peer.
 - **Frames.** A peer whose newest want is under 330 s old sends a `STRATUM_TELEMETRY:` frame (the old timer's format) every 150 s, one per recorded slot, so a day of watching adds under 600 messages to each peer's inbox. Frames stop within about five minutes of the last viewer leaving.
 - **Catch-up.** Each host records its own 150 s slots all the time (`systemscape --probe --record`, private to the daemon). A want the peer has not seen before is answered with the slots that opened after `T`, at most two hours of them (what the view draws), packed into `STRATUM_TELEMETRY_HISTORY:` messages of up to 4 KiB, which is about three messages. The receiver merges them by slot into `<peer>.history.jsonl`, and the view fills its empty ridge slots from that file. A view opened after a quiet night therefore shows the last two hours within a minute or so, then live frames every 150 s.

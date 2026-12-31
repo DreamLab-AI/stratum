@@ -29,6 +29,7 @@ focus = "alpha"
 slug = "system"
 name = "System"
 command = ["/bin/bash", "-lc", '''
+export SYSTEMSCAPE_RENDERER="${SYSTEMSCAPE_RENDERER:-tgk}"
 for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
   if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then exec "$view"; fi
 done
@@ -54,6 +55,7 @@ done
 slug = "activity"
 name = "Activity"
 command = ["/bin/bash", "-lc", '''
+export SYSTEMSCAPE_RENDERER="${SYSTEMSCAPE_RENDERER:-tgk}"
 for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do
   if [ -x "$view" ] && timeout 5 "$view" --version >/dev/null 2>&1; then exec "$view" --activity; fi
 done
@@ -69,6 +71,7 @@ done
 slug = "federation"
 name = "Federation"
 command = ["/bin/bash", "-lc", '''
+export SYSTEMSCAPE_RENDERER="${SYSTEMSCAPE_RENDERER:-tgk}"
 if [ -d /run/telemetry ]; then
   export SYSTEMSCAPE_FEDERATION_VIEW=3d
   for view in /usr/local/bin/systemscape /opt/stratum/bin/systemscape; do

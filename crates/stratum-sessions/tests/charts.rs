@@ -11,8 +11,14 @@ fn charts_launch_on_both_image_layouts_even_when_the_first_binary_is_broken() {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("stub");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("mode");
     };
-    install("workhorse", "echo workhorse \"$@\"");
-    for (layout, expected) in [("exit 1", "workhorse"), ("echo harness \"$@\"", "harness")] {
+    install(
+        "workhorse",
+        "echo \"$SYSTEMSCAPE_RENDERER\" workhorse \"$@\"",
+    );
+    for (layout, expected) in [
+        ("exit 1", "workhorse"),
+        ("echo \"$SYSTEMSCAPE_RENDERER\" harness \"$@\"", "harness"),
+    ] {
         install("harness", layout);
         for (slug, args) in [
             ("system", ""),
@@ -35,17 +41,24 @@ fn charts_launch_on_both_image_layouts_even_when_the_first_binary_is_broken() {
                     "request the 3D chart"
                 );
             }
-            let out = std::process::Command::new("timeout")
-                .args(["5", "bash", "-c", &script])
-                .current_dir(dir.path())
-                .output()
-                .expect("run chart launcher");
-            assert!(out.status.success(), "{slug} failed");
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout).trim(),
-                format!("{expected}{args}"),
-                "wrong {slug} launch"
-            );
+            for renderer in [None, Some("ansi")] {
+                let mut command = std::process::Command::new("timeout");
+                command.env_remove("SYSTEMSCAPE_RENDERER");
+                if let Some(value) = renderer {
+                    command.env("SYSTEMSCAPE_RENDERER", value);
+                }
+                let out = command
+                    .args(["5", "bash", "-c", &script])
+                    .current_dir(dir.path())
+                    .output()
+                    .expect("run chart launcher");
+                assert!(out.status.success(), "{slug} failed");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    format!("{} {expected}{args}", renderer.unwrap_or("tgk")),
+                    "wrong {slug} launch"
+                );
+            }
         }
     }
 }
