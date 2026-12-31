@@ -486,3 +486,23 @@ fn a_name_in_the_index_of_the_reviewed_store_is_safe_to_print() {
     assert_shown("linked", &out, &format!("tier 0 linked: here{SHOWN};"));
     assert_shown("unavailable", &out, &format!("unavailable: gone{SHOWN};"));
 }
+
+#[test]
+fn project_escapes_the_place_a_linked_settings_file_leads_to() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let f = Fixture::new();
+    let odd = f.path("home/odd\u{1b}[31mx\u{9b}31m\nFORGED");
+    fs::create_dir(&odd).expect("mkdir");
+    fs::write(odd.join("claude.json"), "{}").expect("write");
+    symlink(odd.join("claude.json"), f.path("home/.claude.json")).expect("symlink");
+    fs::set_permissions(&odd, fs::Permissions::from_mode(0o500)).expect("chmod");
+    // Root writes there all the same, and then there is no error to read.
+    if fs::write(odd.join("probe"), "").is_ok() {
+        eprintln!("skipped: permissions do not hold for this user");
+        return;
+    }
+    let out = f.project(&[]);
+    fs::set_permissions(&odd, fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(!out.status.success());
+    assert_safe("link", &out);
+}

@@ -1341,7 +1341,8 @@ fn unique(path: &Path) -> PathBuf {
 }
 
 /// Writes through any symlink (the harness homes are links into the
-/// persistent auth directory), atomically.
+/// persistent auth directory), atomically. An error names the place a link
+/// leads to, which the member chose.
 ///
 /// The temporary file is created exclusively, under a name no other write
 /// shares, with mode 0600 from the first byte, so content that may hold
@@ -1373,7 +1374,10 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
         {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create {}", escaped_line(&tmp.to_string_lossy())))
+            }
         }
     };
     let written = file
@@ -1384,11 +1388,11 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
     drop(file);
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("write {}", tmp.display()));
+        return Err(e).with_context(|| format!("write {}", escaped_line(&tmp.to_string_lossy())));
     }
     fs::rename(&tmp, &real).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        anyhow::Error::new(e).context(format!("place {}", real.display()))
+        anyhow::Error::new(e).context(format!("place {}", escaped_line(&real.to_string_lossy())))
     })
 }
 
