@@ -405,6 +405,11 @@ fn tool_filter_escapes_the_error_of_a_server() {
 
 #[test]
 fn bundle_escapes_the_names_in_its_tools_file() {
+    // `bundle` lists the store before it reads a layer.
+    if !std::path::Path::new("/nix/store").is_dir() {
+        eprintln!("skipped: no /nix/store on this machine");
+        return;
+    }
     let f = Fixture::new();
     f.write("Dockerfile.in", "# @LAYERS@\n");
     let layer = format!("[[layer]]\nname = \"l{HOSTILE}\"\ntools = []\n");
