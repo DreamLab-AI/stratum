@@ -994,9 +994,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-node-core"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c452fb75f91a7a6da5af16db60cd5385c871a30763db9e79b25519e2fa3bf521"
+checksum = "6c8c2718a92734cdc970b7013adbac7f1234ae6187bbdcf562d8bed0c146a164"
 dependencies = [
  "base64",
  "bech32",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "stratum-schedule-review"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",

@@ -2,7 +2,7 @@
 
 [package]
 name = "stratum-schedule-review"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.89"
 publish = false
@@ -21,7 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 chrono-tz = "=0.10.4"
 croner = "=4.0.0"
 rustix = { version = "1", features = ["fs","process"] }
-stratum-node-core = "=0.1.0-alpha.28"
+stratum-node-core = "=0.1.0-alpha.31"
 
 [dev-dependencies]
 stratum-safe-io = { path = "../safe-io", features = ["probe"] }
