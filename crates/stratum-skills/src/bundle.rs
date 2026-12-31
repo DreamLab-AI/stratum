@@ -301,7 +301,7 @@ fn stage_layer(
                 .with_context(|| format!("{} has no directory", real.display()))?
                 .join(sibling);
             real = fs::canonicalize(&beside)
-                .with_context(|| format!("resolve {spec}: {}", beside.display()))?;
+                .with_context(|| escaped_line(&format!("resolve {spec}: {}", beside.display())))?;
         }
         if !real.starts_with(STORE) {
             missing.push(format!("{tool} (not a store path: {})", real.display()));
