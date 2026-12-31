@@ -1,4 +1,4 @@
-stratum-schedule-review 0.3.1
+stratum-schedule-review 0.3.2
 First-party Stratum command, AGPL-3.0-only. Source-only: its tests embed
 an example from skills/scheduling/scheduled-jobs, so it is checked in
 the Stratum tree and is not packed as a standalone archive.
@@ -16,7 +16,7 @@ actions in Stratum are its own design (calendars and periods in
 stratum-node-core). It also reads crontab
 files in the form Supercronic loads and carries no Supercronic code.
 Period and calendar arithmetic comes from stratum-node-core
-0.1.0-alpha.28 on crates.io.
+0.1.0-alpha.31 on crates.io.
 
 Validation when published here, on Linux x86-64: the twelve tests, and the
 skill's three example commands by hand. Not checked: a real export, a

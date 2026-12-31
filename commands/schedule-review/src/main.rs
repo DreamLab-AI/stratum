@@ -72,7 +72,8 @@ fn as_utc(t: UnixTime) -> Option<DateTime<Utc>> {
 }
 fn calendar(text: &str, zone: &str, now: UnixTime) -> Option<(Value, DateTime<Utc>)> {
     let schedule = CalendarSchedule::parse(text, zone).ok()?;
-    if schedule.min_gap_secs_from(now) < 300 {
+    // The parser also reads one-off dates, which are not a recurring schedule.
+    if schedule.single_occurrence().is_some() || schedule.min_gap_secs_from(now) < 300 {
         return None;
     }
     Some((
@@ -101,10 +102,12 @@ fn target(source: &Timing, zone: &str, now: UnixTime) -> Option<(Value, DateTime
             {
                 return None;
             }
-            Some((
-                json!({"calendar":due.format("once %Y-%m-%dT%H:%MZ").to_string(),"tz":"UTC"}),
-                due,
-            ))
+            let text = due.format("once %Y-%m-%dT%H:%MZ").to_string();
+            let once = CalendarSchedule::parse(&text, "UTC").ok()?;
+            if as_utc(once.single_occurrence()?)? != due {
+                return None;
+            }
+            Some((json!({"calendar":once.as_str(),"tz":once.tz()}), due))
         }
     }
 }
@@ -322,6 +325,17 @@ mod tests {
         assert_eq!(rows[2]["holds"][0], "next_occurrence_changed");
         assert_eq!(rows[2]["proposed_next_utc"], "2030-01-01T00:30:00Z");
         assert_eq!(rows[3]["timing_for_review"]["calendar"], "0 9 * * 1-5");
+    }
+    #[test]
+    fn one_off_date_is_not_a_recurring_expression() {
+        let now = UnixTime::from_secs(1_893_456_120);
+        let expr = "once 2030-01-01T02:00Z".to_string();
+        assert!(CalendarSchedule::parse(&expr, "UTC").is_ok());
+        assert!(target(&Timing::Cron { expr }, "UTC", now).is_none());
+        let run_at = "2030-01-01T03:00:00+01:00".to_string();
+        let (timing, due) = target(&Timing::Once { run_at }, "UTC", now).unwrap();
+        assert_eq!(timing["calendar"], "once 2030-01-01T02:00Z");
+        assert_eq!(Some(due), time("2030-01-01T02:00:00Z"));
     }
     #[test]
     fn fail_closed_on_history_or_state() {
