@@ -53,7 +53,7 @@ ARG META_COMMIT=40b48fcd5086cd7e0a51403132539cca0aa6f8b7
 # a time no earlier than theirs. Every Dockerfile in deploy/ that installs
 # Debian packages carries the same value (checked by
 # crates/stratum-e2e/tests/e2e/compose.rs, d01_apt_get_reads_a_pinned_debian_snapshot).
-ARG DEBIAN_SNAPSHOT=20261208T000000Z
+ARG DEBIAN_SNAPSHOT=20261231T000000Z
 
 
 # --- meta, from its repository at exactly META_COMMIT, with the lock file
@@ -91,7 +91,7 @@ RUN test "${#META_COMMIT}" = 40 \
 
 
 # --- no meta: the same two directories, empty.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS meta-0
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS meta-0
 RUN install -d /out/bin /out/share
 
 
@@ -99,7 +99,7 @@ FROM meta-${WITH_META} AS meta
 
 
 # --- The workspace image.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG WITH_META
 ARG DEBIAN_SNAPSHOT
 

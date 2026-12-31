@@ -55,7 +55,7 @@ ARG CARGO_AUDITABLE_VERSION=0.7.8
 # a time no earlier than theirs. Every Dockerfile in deploy/ that installs
 # Debian packages carries the same value (checked by
 # crates/stratum-e2e/tests/e2e/compose.rs, d01_apt_get_reads_a_pinned_debian_snapshot).
-ARG DEBIAN_SNAPSHOT=20261208T000000Z
+ARG DEBIAN_SNAPSHOT=20261231T000000Z
 
 
 # --- Shared builder: toolchain, binutils for the section check, and
