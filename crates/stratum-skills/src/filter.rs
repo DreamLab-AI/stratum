@@ -47,6 +47,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::text::{escaped_line, one_line_error, toml_error};
+
 /// The only groups-file schema string this build reads.
 const SCHEMA: &str = "stratum-tool-groups/1";
 
@@ -131,7 +133,15 @@ impl Groups {
     /// On bad TOML, an unknown key, another schema string, a malformed group
     /// or tool name, or a tool that is in two groups.
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        let raw: RawGroups = toml::from_str(text).context("parse tool groups")?;
+        let raw: RawGroups = toml::from_str(text)
+            .map_err(|e| toml_error(&e))
+            .context("parse tool groups")?;
+        Self::from_raw(raw, text).map_err(|e| one_line_error(&e))
+    }
+
+    /// Validates `raw`, which was read from `text`. An error quotes what it
+    /// refuses as it was written.
+    fn from_raw(raw: RawGroups, text: &str) -> Result<Self> {
         ensure!(
             raw.schema == SCHEMA,
             "tool groups schema is `{}`, this build reads `{SCHEMA}`",
@@ -457,9 +467,14 @@ fn to_client(line: &str) -> io::Result<()> {
     out.flush()
 }
 
+/// Tells the log one thing. It can quote the names a server gave its tools.
 fn note(text: &str) {
     // Standard error may be closed; there is nobody else to tell.
-    let _ = writeln!(io::stderr().lock(), "stratum-skills tool-filter: {text}");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "stratum-skills tool-filter: {}",
+        escaped_line(text)
+    );
 }
 
 /// Reads one line without its line ending; `None` at the end of input.
@@ -663,7 +678,11 @@ fn audit(groups: &Groups, command: &[OsString]) -> Result<ExitCode> {
         listed.len()
     )?;
     if !unlisted.is_empty() {
-        writeln!(out, "offered and in no group: {}", join(unlisted.clone()))?;
+        writeln!(
+            out,
+            "offered and in no group: {}",
+            escaped_line(&join(unlisted.clone()))
+        )?;
     }
     if !missing.is_empty() {
         writeln!(out, "listed and not offered: {}", join(missing.clone()))?;

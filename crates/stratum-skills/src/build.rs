@@ -343,11 +343,11 @@ fn resolve_applications(
             let (name, suffix) = spec.split_at(spec.find('/').unwrap_or(spec.len()));
             if let Some(tool) = suffix.strip_prefix('/') {
                 crate::catalogue::check_name(tool).map_err(|why| {
-                    anyhow::anyhow!("{}: invalid application tool {tool}: {why}", entry.name)
+                    anyhow::anyhow!("{}: invalid application tool {tool:?}: {why}", entry.name)
                 })?;
             }
             crate::catalogue::check_name(name).map_err(|why| {
-                anyhow::anyhow!("{}: invalid application {name}: {why}", entry.name)
+                anyhow::anyhow!("{}: invalid application {name:?}: {why}", entry.name)
             })?;
             if let Some(app) = bindings.and_then(|b| b.entries.iter().find(|a| a.name == name)) {
                 *server = format!("{}{suffix}", app.mcp[0]);
@@ -449,6 +449,22 @@ pub(crate) fn remove_tree(store: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
+/// `path` in quotes with its control characters escaped. A skill's author
+/// chooses the names of its files, and a terminal would act on a raw one.
+pub(crate) fn quoted(path: &Path) -> String {
+    format!("{:?}", path.to_string_lossy())
+}
+
+/// What stopped a walk of `dir`. The message of `walkdir` has the path as it
+/// is, so only the cause behind it is kept.
+pub(crate) fn walk_error(doing: &str, dir: &Path, e: walkdir::Error) -> anyhow::Error {
+    let what = format!("{doing} {}", quoted(e.path().unwrap_or(dir)));
+    match e.into_io_error() {
+        Some(io) => anyhow::Error::new(io).context(what),
+        None => anyhow::anyhow!("{what}: a link leads back to a directory above it"),
+    }
+}
+
 type Files = BTreeMap<String, (Vec<u8>, u32)>;
 
 /// The skill's files after rewriting, keyed by relative path, with modes.
@@ -481,7 +497,7 @@ fn read_skill(
                 && !matches!(name.as_ref(), "target" | "node_modules" | "__pycache__")
         });
     for item in walk {
-        let item = item.with_context(|| format!("walk {}", dir.display()))?;
+        let item = item.map_err(|e| walk_error("walk", dir, e))?;
         let rel = item.path().strip_prefix(dir).unwrap_or(item.path());
         if rel.as_os_str().is_empty() {
             continue;
@@ -490,9 +506,9 @@ fn read_skill(
         if let Some(root) = &root {
             if item.path_is_symlink() {
                 let to = fs::canonicalize(item.path())
-                    .with_context(|| format!("resolve the link {rel_s}"))?;
+                    .with_context(|| format!("resolve the link {rel_s:?}"))?;
                 if !to.starts_with(root) {
-                    bail!("the link {rel_s} points outside the skill directory");
+                    bail!("the link {rel_s:?} points outside the skill directory");
                 }
             }
         }
@@ -503,18 +519,18 @@ fn read_skill(
         {
             continue;
         }
-        let meta = item.metadata()?;
+        let meta = item.metadata().map_err(|e| walk_error("read", dir, e))?;
         if meta.len() > MAX_FILE_BYTES {
             if intake == Intake::Member {
                 bail!(
-                    "{rel_s} is {} bytes; the largest file a skill may carry is {MAX_FILE_BYTES}",
+                    "{rel_s:?} is {} bytes; the largest file a skill may carry is {MAX_FILE_BYTES}",
                     meta.len()
                 );
             }
             continue;
         }
         let mut bytes =
-            fs::read(item.path()).with_context(|| format!("read {}", item.path().display()))?;
+            fs::read(item.path()).with_context(|| format!("read {}", quoted(item.path())))?;
         let exec = meta.permissions().mode() & 0o111 != 0;
         if is_text(&rel_s) {
             if let Ok(text) = String::from_utf8(bytes.clone()) {
@@ -736,11 +752,11 @@ fn write_tree(target: &Path, files: &Files) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        fs::write(&path, bytes).with_context(|| format!("write {}", quoted(&path)))?;
         fs::set_permissions(&path, fs::Permissions::from_mode(*mode))?;
     }
     for item in WalkDir::new(&tmp).contents_first(true) {
-        let item = item?;
+        let item = item.map_err(|e| walk_error("walk", &tmp, e))?;
         if item.file_type().is_dir() {
             fs::set_permissions(item.path(), fs::Permissions::from_mode(0o555))?;
         }
@@ -751,7 +767,7 @@ fn write_tree(target: &Path, files: &Files) -> Result<()> {
 
 fn make_writable(dir: &Path) -> Result<()> {
     for item in WalkDir::new(dir) {
-        let item = item?;
+        let item = item.map_err(|e| walk_error("walk", dir, e))?;
         let mode = if item.file_type().is_dir() {
             0o755
         } else {

@@ -1,6 +1,6 @@
 ---
 name: design-specification
-description: "Build or restyle an interface to a written design specification: find the brand rules and design tokens a project already has, write the missing ones as a token file in the Design Tokens format, have each open decision agreed by the person who owns it before building, and hold every option to an accessibility gate before it is offered. Covers the case with no specification, where two or three directions are shown on real content and the chosen one is written down, and the decisions that a dashboard, a phone screen, a deck and an email each need. Not a catalogue of styles, not an audit of a finished interface and not a guide to one component library."
+description: "Build or restyle an interface to a written design specification: find the brand rules and design tokens a project already has, write the missing ones as a token file in the Design Tokens format, have each open decision agreed by the person who owns it before building, and hold every option to an accessibility gate before it is offered. Covers the case with no specification, where two or three directions are shown on real content and the chosen one is written down, and the decisions that a dashboard, a phone or mobile app screen, a deck and an email each need. Not a catalogue of styles, not an audit of a finished interface and not a guide to one component library."
 license: "AGPL-3.0-only (see NOTICE)"
 ---
 # Design specification

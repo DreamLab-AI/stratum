@@ -313,10 +313,12 @@ impl Ledger {
             .with_context(|| format!("parse ledger {}", path.display()))?;
         match v.get("schema").and_then(Value::as_str) {
             Some(SCHEMA) => serde_json::from_value(v)
+                .map_err(|e| crate::text::one_line_error(&e.into()))
                 .with_context(|| format!("parse ledger {}", path.display())),
             Some(other) => bail!(
-                "ledger {} has schema `{other}`; this build reads `{SCHEMA}`",
-                path.display()
+                "ledger {} has schema `{}`; this build reads `{SCHEMA}`",
+                path.display(),
+                crate::text::escaped_line(other)
             ),
             None => Self::migrate(&v, codex_unwritable)
                 .with_context(|| format!("{} is not a projection ledger", path.display())),

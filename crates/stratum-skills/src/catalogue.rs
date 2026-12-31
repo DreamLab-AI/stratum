@@ -72,14 +72,16 @@ struct File {
 /// When the file cannot be read or parsed, or fails a check.
 pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let file: File = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let file: File = toml::from_str(&text)
+        .map_err(|e| crate::text::toml_error(&e))
+        .with_context(|| format!("parse {}", path.display()))?;
     let mut names = std::collections::BTreeSet::new();
     for e in &file.skill {
         if !names.insert(e.name.as_str()) {
             bail!("{}: named twice", e.name);
         }
         if let Err(why) = check_name(&e.name) {
-            bail!("{}: not a valid skill name ({why})", e.name);
+            bail!("{:?}: not a valid skill name ({why})", e.name);
         }
     }
     for e in &file.skill {
@@ -208,6 +210,8 @@ impl Index {
     pub(crate) fn read(store: &Path) -> Result<Self> {
         let path = store.join("index.json");
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow::Error::msg(crate::text::escaped_line(&e.to_string())))
+            .with_context(|| format!("parse {}", path.display()))
     }
 }

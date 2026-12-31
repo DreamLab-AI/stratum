@@ -127,11 +127,11 @@ fn tree_bytes(dir: &Path) -> Result<u64> {
     }
     let mut bytes = 0u64;
     for item in WalkDir::new(dir) {
-        let item = item.with_context(|| format!("measure {}", dir.display()))?;
+        let item = item.map_err(|e| build::walk_error("measure", dir, e))?;
         if item.file_type().is_file() {
             let meta = item
                 .metadata()
-                .with_context(|| format!("measure {}", item.path().display()))?;
+                .map_err(|e| build::walk_error("measure", dir, e))?;
             bytes = bytes.saturating_add(meta.len());
         }
     }

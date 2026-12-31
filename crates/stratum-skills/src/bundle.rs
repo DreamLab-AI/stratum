@@ -34,6 +34,7 @@ use walkdir::WalkDir;
 
 use crate::check::which;
 use crate::closure::{closure_with, references_in, STORE};
+use crate::text::escaped_line;
 
 #[derive(Debug, Deserialize)]
 struct Tools {
@@ -161,7 +162,10 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
         }
         for name in &tools.required {
             if !inp.out.join("opt/stratum/bin").join(name).is_file() {
-                bail!("missing required tool {name} from the Nix store");
+                bail!(
+                    "missing required tool {} from the Nix store",
+                    escaped_line(name)
+                );
             }
         }
         stage_extras(inp, tools, &placements, &mut report)?;
@@ -256,7 +260,7 @@ fn keep_gpu_packages(tools: &mut Tools, report: &mut String) {
             let _ = writeln!(
                 report,
                 "layer {}: prune_env ignored (--keep-gpu-packages): torch and CUDA packages kept",
-                layer.name
+                escaped_line(&layer.name)
             );
         }
     }
@@ -297,7 +301,7 @@ fn stage_layer(
                 .with_context(|| format!("{} has no directory", real.display()))?
                 .join(sibling);
             real = fs::canonicalize(&beside)
-                .with_context(|| format!("resolve {spec}: {}", beside.display()))?;
+                .with_context(|| escaped_line(&format!("resolve {spec}: {}", beside.display())))?;
         }
         if !real.starts_with(STORE) {
             missing.push(format!("{tool} (not a store path: {})", real.display()));
@@ -332,7 +336,7 @@ fn stage_layer(
         let _ = writeln!(
             report,
             "layer {}: pruned {env_name}: dropped {dropped} entries",
-            layer.name
+            escaped_line(&layer.name)
         );
     }
     let sizes = closure_with(&roots, &seeds)?;
@@ -351,7 +355,7 @@ fn stage_layer(
             let _ = writeln!(
                 report,
                 "layer {}: WARNING {entry} matches a prune pattern but is still referenced",
-                layer.name
+                escaped_line(&layer.name)
             );
         }
         placements.push((rel_dir.to_owned(), entry.clone()));
@@ -361,13 +365,13 @@ fn stage_layer(
     let not_found = if missing.is_empty() {
         String::new()
     } else {
-        format!("; not found: {}", missing.join(", "))
+        format!("; not found: {}", escaped_line(&missing.join(", ")))
     };
     let _ = writeln!(
         report,
         "layer {}: {count} store paths, {} MiB{not_found}",
         dir.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| escaped_line(&n.to_string_lossy()))
             .unwrap_or_default(),
         bytes >> 20,
     );
@@ -388,7 +392,11 @@ fn stage_extras(
             fs::create_dir_all(dest.parent().context("parent")?)?;
             fs::copy(f, &dest)?;
         } else {
-            let _ = writeln!(report, "extra file missing: {}", f.display());
+            let _ = writeln!(
+                report,
+                "extra file missing: {}",
+                escaped_line(&f.to_string_lossy())
+            );
         }
     }
     let mut scanned: Vec<PathBuf> = placements

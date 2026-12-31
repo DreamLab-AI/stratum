@@ -614,3 +614,136 @@ fn sm12_published_text_carries_nothing_private() {
         }
     }
 }
+
+/// Runs the command and returns all it printed, which must hold `shown` and
+/// no escape character.
+fn printed_safely(args: &[&str], shown: &str) -> String {
+    let out = run(args);
+    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(!all.contains('\u{1b}'), "{args:?} printed {all:?}");
+    assert!(all.contains(shown), "{args:?} printed {all:?}");
+    all
+}
+
+#[test]
+fn what_a_catalogue_says_reaches_the_terminal_escaped() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let module = tmp.path().join("module");
+    skills(&module, &["good"], "keep", "text");
+    let store = tmp.path().join("store");
+    let build = [
+        "build",
+        "--strict",
+        "--module",
+        text(&module),
+        "--out",
+        text(&store),
+    ];
+    for (name, action, rest, shown) in [
+        (r"\u001b[31mbad", "keep", "", r"\u{1b}[31mbad"),
+        // Not allowed in TOML: the parse error quotes the line.
+        ("\u{1b}[31mbad", "keep", "", r"\u{1b}[31mbad"),
+        ("good", r"\u001b[31mbad", "", r"\u{1b}[31mbad"),
+        (
+            "good",
+            "keep",
+            r#"mcp = ["app:\u001b[31mbad"]"#,
+            r"\u{1b}[31mbad",
+        ),
+        (
+            "good",
+            "keep",
+            r#"mcp = ["app:ok/\u001b[31mbad"]"#,
+            r"\u{1b}[31mbad",
+        ),
+    ] {
+        fs::write(
+            module.join("catalogue.toml"),
+            format!(
+                "[[skill]]\nname = \"{name}\"\naction = \"{action}\"\nclass = \"prompt\"\n{rest}\n"
+            ),
+        )
+        .expect("write");
+        let all = printed_safely(&build, shown);
+        assert!(all.starts_with("Error: "), "{all}");
+    }
+
+    // A requirement is not refused: `check` prints it in its table.
+    fs::write(
+        module.join("catalogue.toml"),
+        "[[skill]]\nname = \"good\"\naction = \"keep\"\nclass = \"prompt\"\n\
+         commands = [\"\\u001b[31mbad\\n|row\"]\n",
+    )
+    .expect("write");
+    let out = run(&build);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let registry = tmp.path().join("mcp.json");
+    fs::write(&registry, r#"{"mcpServers":{}}"#).expect("write");
+    printed_safely(
+        &["check", "--store", text(&store), "--mcp", text(&registry)],
+        "|  [31mbad /row | **no** | not on PATH |",
+    );
+}
+
+#[test]
+fn the_file_names_of_a_skill_reach_the_terminal_escaped() {
+    use std::os::unix::fs::symlink;
+    const RAW: &str = "\u{1b}[31mbad";
+    const SHOWN: &str = r"\u{1b}[31mbad";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let module = tmp.path().join("module");
+    skills(&module, &["good"], "keep", "text");
+    let reviewed = tmp.path().join("reviewed");
+    let out = run(&["build", "--module", text(&module), "--out", text(&reviewed)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let good = module.join("good");
+    let odd = good.join(RAW);
+    let catalogue = module.join("catalogue.toml");
+    let store = tmp.path().join("store");
+    let from_module = ["build", "--module", text(&module), "--out", text(&store)];
+    let from_source = [
+        "build",
+        "--source",
+        text(&module),
+        "--catalogue",
+        text(&catalogue),
+        "--out",
+        text(&store),
+    ];
+    let mine = tmp.path().join("mine");
+    let add = [
+        "add",
+        text(&good),
+        "--name",
+        "mine",
+        "--store",
+        text(&reviewed),
+        "--member-store",
+        text(&mine),
+    ];
+
+    symlink("/nonexistent/stratum-test", &odd).expect("symlink");
+    printed_safely(&from_module, SHOWN);
+    printed_safely(&from_source, SHOWN);
+    printed_safely(&add, SHOWN);
+
+    fs::remove_file(&odd).expect("remove");
+    symlink(".", &odd).expect("symlink");
+    printed_safely(&from_module, "a link leads back to a directory above it");
+
+    fs::remove_file(&odd).expect("remove");
+    symlink(&catalogue, &odd).expect("symlink");
+    printed_safely(&add, "points outside the skill directory");
+
+    fs::remove_file(&odd).expect("remove");
+    fs::File::create(&odd)
+        .and_then(|file| file.set_len(64 * 1024 * 1024 + 1))
+        .expect("a large file");
+    printed_safely(&add, "the largest file a skill may carry");
+
+    let root = tmp.path().join("root");
+    fs::create_dir_all(root.join(RAW)).expect("mkdir");
+    fs::write(root.join(RAW).join("SKILL.md"), b"\xff").expect("write");
+    printed_safely(&["audit", text(&root)], SHOWN);
+}

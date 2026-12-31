@@ -43,6 +43,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::check::{expand, read_registry, Server};
+use crate::text::{one_line_error, toml_error};
 
 /// The only schema string this build reads.
 pub(crate) const SCHEMA: &str = "stratum-profile/1";
@@ -846,7 +847,15 @@ impl Profile {
     /// chain that omits a claimant, or a chain over a value that is not an
     /// array.
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        let raw: RawProfile = toml::from_str(text).context("parse profile")?;
+        let raw: RawProfile = toml::from_str(text)
+            .map_err(|e| toml_error(&e))
+            .context("parse profile")?;
+        Self::from_raw(raw, text).map_err(|e| one_line_error(&e))
+    }
+
+    /// Validates `raw`, which was read from `text`. An error quotes what it
+    /// refuses as it was written.
+    fn from_raw(raw: RawProfile, text: &str) -> Result<Self> {
         ensure!(
             raw.schema == SCHEMA,
             "profile schema is `{}`, this build reads `{SCHEMA}`",
