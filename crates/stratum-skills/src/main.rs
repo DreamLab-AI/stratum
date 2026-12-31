@@ -474,6 +474,7 @@ fn run(cmd: Cmd) -> Result<ExitCode> {
             tar,
             keep_gpu_packages,
         } => run_bundle(&bundle::Inputs {
+            store: Path::new(closure::STORE),
             tools: tools.as_deref(),
             toolchain_image: toolchain_image.as_deref(),
             out: &out,

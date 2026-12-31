@@ -27,22 +27,24 @@ const HASH_LEN: usize = 32;
 ///
 /// When the store cannot be listed, or a root is not inside the store.
 pub(crate) fn closure(roots: &[PathBuf]) -> Result<BTreeMap<String, u64>> {
-    closure_with(roots, &BTreeSet::new())
+    closure_with(Path::new(STORE), roots, &BTreeSet::new())
 }
 
 /// [`closure`], also starting from store paths named by hash in `seeds`
 /// (the references found in files outside the store, see
-/// [`references_in`]).
+/// [`references_in`]). `store` is [`STORE`] except in tests; the references
+/// looked for in files name [`STORE`] whatever it is.
 ///
 /// # Errors
 ///
 /// As [`closure`].
 pub(crate) fn closure_with(
+    store: &Path,
     roots: &[PathBuf],
     seeds: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, u64>> {
-    let names: BTreeMap<String, String> = fs::read_dir(STORE)
-        .with_context(|| format!("list {STORE}"))?
+    let names: BTreeMap<String, String> = fs::read_dir(store)
+        .with_context(|| format!("list {}", store.display()))?
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -54,8 +56,8 @@ pub(crate) fn closure_with(
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for root in roots {
-        let entry =
-            store_entry(root).with_context(|| format!("{} is not in {STORE}", root.display()))?;
+        let entry = store_entry(store, root)
+            .with_context(|| format!("{} is not in {}", root.display(), store.display()))?;
         if seen.insert(entry.clone()) {
             queue.push_back(entry);
         }
@@ -72,7 +74,7 @@ pub(crate) fn closure_with(
     while let Some(entry) = queue.pop_front() {
         let mut size = 0u64;
         let mut refs = BTreeSet::new();
-        let base = Path::new(STORE).join(&entry);
+        let base = store.join(&entry);
         for item in WalkDir::new(&base).follow_links(false) {
             let Ok(item) = item else { continue };
             let ft = item.file_type();
@@ -126,14 +128,14 @@ pub(crate) fn references_in(path: &Path) -> BTreeSet<String> {
 
 /// The top-level store entry a path is in, following symlinks outside the
 /// store into it.
-fn store_entry(path: &Path) -> Result<String> {
-    let resolved = if path.starts_with(STORE) {
+fn store_entry(store: &Path, path: &Path) -> Result<String> {
+    let resolved = if path.starts_with(store) {
         path.to_path_buf()
     } else {
         fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?
     };
     let rest = resolved
-        .strip_prefix(STORE)
+        .strip_prefix(store)
         .map_err(|_| anyhow::anyhow!("outside the store"))?;
     let Some(first) = rest.components().next() else {
         bail!("is the store itself");

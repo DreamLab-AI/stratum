@@ -33,7 +33,7 @@ use serde::Deserialize;
 use walkdir::WalkDir;
 
 use crate::check::which;
-use crate::closure::{closure_with, references_in, STORE};
+use crate::closure::{closure_with, references_in};
 use crate::text::escaped_line;
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +72,8 @@ struct EnvPass {
 /// Inputs to one bundle run.
 #[derive(Debug)]
 pub(crate) struct Inputs<'a> {
+    /// The Nix store: [`crate::closure::STORE`], except in tests.
+    pub(crate) store: &'a Path,
     pub(crate) tools: Option<&'a Path>,
     pub(crate) toolchain_image: Option<&'a str>,
     pub(crate) out: &'a Path,
@@ -140,7 +142,7 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
         }
     }
     if let Some(tools) = &tools {
-        let env = toolchain_env(tools, &mut first_seeds)?;
+        let env = toolchain_env(inp.store, tools, &mut first_seeds)?;
         fs::write(inp.out.join("etc/stratum/toolchain.env"), env)?;
         for (i, layer) in tools.layer.iter().enumerate() {
             let seeds = if i == 0 {
@@ -150,7 +152,7 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
             };
             let dir = format!("layers/{:02}-{}", i + 1, layer.name);
             total_bytes += stage_layer(
-                inp.out,
+                inp,
                 &dir,
                 layer,
                 seeds,
@@ -186,11 +188,11 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
     );
     fs::write(inp.out.join("bundle-report.txt"), &report)?;
     if inp.tar_stdout {
-        stream_tar(inp.out, &placements, std::io::stdout().lock())?;
+        stream_tar(inp.store, inp.out, &placements, std::io::stdout().lock())?;
     } else {
         for (dir, entry) in &placements {
             copy_tree(
-                &Path::new(STORE).join(entry),
+                &inp.store.join(entry),
                 &inp.out.join(dir).join("nix/store").join(entry),
             )?;
         }
@@ -201,7 +203,12 @@ pub(crate) fn bundle(inp: &Inputs<'_>) -> Result<String> {
 /// Writes the context as one tar: the small generated parts from `small`,
 /// then every placed store path under its layer, symlinks kept as links and
 /// modes as they are.
-fn stream_tar(small: &Path, placements: &[Placement], out: impl std::io::Write) -> Result<()> {
+fn stream_tar(
+    store: &Path,
+    small: &Path,
+    placements: &[Placement],
+    out: impl std::io::Write,
+) -> Result<()> {
     let mut b = tar::Builder::new(out);
     b.follow_symlinks(false);
     b.mode(tar::HeaderMode::Complete);
@@ -215,7 +222,7 @@ fn stream_tar(small: &Path, placements: &[Placement], out: impl std::io::Write) 
         append(&mut b, Path::new(&name), &path)?;
     }
     for (dir, entry) in placements {
-        let src = Path::new(STORE).join(entry);
+        let src = store.join(entry);
         append(&mut b, &Path::new(dir).join("nix/store").join(entry), &src)?;
     }
     b.finish().context("finish the tar")?;
@@ -269,7 +276,7 @@ fn keep_gpu_packages(tools: &mut Tools, report: &mut String) {
 /// Resolves one layer's tools, links them, and copies the store paths of
 /// their closure that no lower layer took. Returns the bytes copied.
 fn stage_layer(
-    out: &Path,
+    inp: &Inputs<'_>,
     dir: &str,
     layer: &Layer,
     mut seeds: BTreeSet<String>,
@@ -277,6 +284,7 @@ fn stage_layer(
     placements: &mut Vec<Placement>,
     report: &mut String,
 ) -> Result<u64> {
+    let (store, out) = (inp.store, inp.out);
     let mut roots = Vec::new();
     let mut pruned_env: Option<String> = None;
     let mut missing = Vec::new();
@@ -303,7 +311,7 @@ fn stage_layer(
             real = fs::canonicalize(&beside)
                 .with_context(|| escaped_line(&format!("resolve {spec}: {}", beside.display())))?;
         }
-        if !real.starts_with(STORE) {
+        if !real.starts_with(store) {
             missing.push(format!("{tool} (not a store path: {})", real.display()));
             continue;
         }
@@ -311,7 +319,7 @@ fn stage_layer(
         if link.symlink_metadata().is_err() {
             symlink(&real, &link)?;
         }
-        let entry = store_entry_name(&real)?;
+        let entry = store_entry_name(store, &real)?;
         if !layer.prune_env.is_empty() && entry.ends_with("-env") {
             pruned_env = Some(entry);
         } else {
@@ -323,7 +331,7 @@ fn stage_layer(
     fs::create_dir_all(dir.join("nix/store"))?;
     if let Some(env_name) = &pruned_env {
         let staged = dir.join("nix/store").join(env_name);
-        let dropped = copy_pruned_env(&Path::new(STORE).join(env_name), &staged, &layer.prune_env)?;
+        let dropped = copy_pruned_env(&store.join(env_name), &staged, &layer.prune_env)?;
         // The pruned copy names itself (its wrappers point into the env);
         // following that would walk the original, unpruned env again.
         let own_hash = env_name.split_once('-').map_or("", |(h, _)| h).to_owned();
@@ -339,7 +347,7 @@ fn stage_layer(
             escaped_line(&layer.name)
         );
     }
-    let sizes = closure_with(&roots, &seeds)?;
+    let sizes = closure_with(store, &roots, &seeds)?;
     let mut bytes = 0u64;
     let mut count = 0usize;
     for (entry, size) in &sizes {
@@ -401,7 +409,7 @@ fn stage_extras(
     }
     let mut scanned: Vec<PathBuf> = placements
         .iter()
-        .map(|(_, entry)| Path::new(STORE).join(entry))
+        .map(|(_, entry)| inp.store.join(entry))
         .collect();
     scanned.push(inp.out.join("layers"));
     let outside = outside_references(&scanned)?;
@@ -429,7 +437,7 @@ fn stage_extras(
 /// The attach script sources these assignments. In portable builds every
 /// value must be a real store path, including development headers that no
 /// executable necessarily references.
-fn toolchain_env(tools: &Tools, seeds: &mut BTreeSet<String>) -> Result<String> {
+fn toolchain_env(store: &Path, tools: &Tools, seeds: &mut BTreeSet<String>) -> Result<String> {
     let mut text = String::from("# Toolchain environment (stratum-skills bundle).\n");
     for var in &tools.env.pass {
         if !valid_name(var) {
@@ -438,7 +446,7 @@ fn toolchain_env(tools: &Tools, seeds: &mut BTreeSet<String>) -> Result<String> 
         if let Ok(v) = std::env::var(var) {
             if tools.portable {
                 let path = Path::new(&v);
-                let entry = store_entry_name(path)
+                let entry = store_entry_name(store, path)
                     .with_context(|| format!("{var} must name a Nix store path"))?;
                 if !path.exists()
                     || path
@@ -507,8 +515,8 @@ fn write_dockerfile(inp: &Inputs<'_>, layer_dirs: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn store_entry_name(path: &Path) -> Result<String> {
-    let rest = path.strip_prefix(STORE).context("outside the store")?;
+fn store_entry_name(store: &Path, path: &Path) -> Result<String> {
+    let rest = path.strip_prefix(store).context("outside the store")?;
     Ok(rest
         .components()
         .next()
@@ -683,6 +691,92 @@ prune_env = ["torch", "nvidia"]
                     "{file} prunes {package}"
                 );
             }
+        }
+    }
+
+    /// Every line of the report, and every error, that names something of the
+    /// tools file. The store is made up, so it runs without Nix.
+    #[test]
+    fn the_messages_show_the_names_of_the_tools_file_escaped() {
+        use std::os::unix::fs::PermissionsExt;
+        const HOSTILE: &str = r"\u001b[31mx\u009b31m\nFORGED";
+        const SHOWN: &str = r"\u{1b}[31mx\u{9b}31m\nFORGED";
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonical");
+        let store = root.join("store");
+        // An absolute path in `tools` is found without a change to PATH.
+        let tool = |entry: &str| {
+            let bin = store.join(entry).join("bin");
+            fs::create_dir_all(&bin).expect("mkdir");
+            let file = bin.join("tool");
+            fs::write(&file, "#!/bin/sh\n").expect("write");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+            file.display().to_string()
+        };
+        let env = tool("0123456789abcdfghijklmnpqrsvwxyz-python-env");
+        let torch = tool("1123456789abcdfghijklmnpqrsvwxyz-torch-2");
+        let template = root.join("Dockerfile.in");
+        fs::write(&template, "# @LAYERS@\n").expect("write");
+        let layer = |tools: &str, prune: &str| {
+            format!("[[layer]]\nname = \"l{HOSTILE}\"\ntools = [{tools}]\nprune_env = [{prune}]\n")
+        };
+        for (gpu, tools, shown) in [
+            (false, layer("", ""), format!("layer 01-l{SHOWN}: 0 store")),
+            (
+                true,
+                layer("", r#""torch""#),
+                format!("layer l{SHOWN}: prune_env ignored"),
+            ),
+            (
+                false,
+                layer(&format!("\"{env}\""), r#""torch""#),
+                format!("layer l{SHOWN}: pruned 0123456789abcdfghijklmnpqrsvwxyz-python-env"),
+            ),
+            (
+                false,
+                layer(&format!("\"{torch}\""), r#""torch""#),
+                format!("layer l{SHOWN}: WARNING 1123456789abcdfghijklmnpqrsvwxyz-torch-2"),
+            ),
+            (
+                false,
+                layer(&format!("\"no{HOSTILE}\""), ""),
+                format!("not found: no{SHOWN}"),
+            ),
+            (
+                false,
+                layer(&format!("\"{torch}=no{HOSTILE}\""), ""),
+                format!("resolve {torch}=no{SHOWN}: "),
+            ),
+            (
+                false,
+                format!("required = [\"no{HOSTILE}\"]\nlayer = []\n"),
+                format!("missing required tool no{SHOWN} from"),
+            ),
+            (
+                false,
+                format!("{}[extra]\nfiles = [\"/no{HOSTILE}\"]\n", layer("", "")),
+                format!("extra file missing: /no{SHOWN}"),
+            ),
+        ] {
+            let file = root.join("tools.toml");
+            fs::write(&file, tools).expect("write");
+            let said = bundle(&Inputs {
+                store: &store,
+                tools: Some(&file),
+                toolchain_image: None,
+                out: &root.join("out"),
+                binaries: &[],
+                etc: &[],
+                template: &template,
+                tar_stdout: false,
+                keep_gpu_packages: gpu,
+            })
+            .unwrap_or_else(|e| format!("{e:#}"));
+            assert!(said.contains(&shown), "{shown}: {said:?}");
+            assert!(
+                !said.contains(|c: char| c.is_control() && c != '\n') && !said.contains("\nFORGED"),
+                "{shown}: {said:?}"
+            );
         }
     }
 
