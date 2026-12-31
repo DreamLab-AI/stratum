@@ -35,6 +35,7 @@ mod project;
 mod reach;
 mod serve;
 mod stdlib;
+mod text;
 
 use std::fs;
 use std::io;
@@ -507,7 +508,7 @@ fn run_remove(member: &Path, name: &str) -> Result<()> {
 
 fn run_audit(root: &Path, out: Option<PathBuf>) -> Result<()> {
     let skills = audit::audit_root(root)?;
-    let json = serde_json::to_string_pretty(&skills)?;
+    let json = text::json_escaped(&serde_json::to_string_pretty(&skills)?);
     match out {
         Some(path) => {
             fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
@@ -629,6 +630,8 @@ fn run_add(args: AddArgs) -> Result<()> {
             format!("unchanged sha256:{} (already in the store)", &digest[..12])
         }
         member::Added::Replaced { digest, previous } => {
+            // The member's own index says what the previous digest was.
+            let previous = text::escaped_line(previous);
             format!("replaced {previous} with sha256:{}", &digest[..12])
         }
     };

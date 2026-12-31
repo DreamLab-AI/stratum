@@ -88,6 +88,7 @@ use crate::profile::{
     Clash, Harness, MemberSkills, Profile, Requirement, Slot, Verdict, NOTICES_FEATURE,
     REGISTRY_FEATURE,
 };
+use crate::text::escaped_line;
 
 /// Schema string of the report file.
 const REPORT_SCHEMA: &str = "stratum-projection-report/1";
@@ -305,7 +306,9 @@ impl Outcome {
             ));
         }
         lines.extend(self.report.notes.iter().cloned());
-        lines
+        // They quote the profile, the member's own settings and the member
+        // store's index.
+        lines.iter().map(|line| escaped_line(line)).collect()
     }
 }
 

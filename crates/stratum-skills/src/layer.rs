@@ -25,6 +25,7 @@ use anyhow::Result;
 
 use crate::catalogue::{check_name, Index, IndexEntry, Origin};
 use crate::member::plain;
+use crate::text::escaped_line;
 
 /// One skill and the store that holds its files.
 #[derive(Debug, Clone)]
@@ -95,8 +96,9 @@ pub(crate) fn read(reviewed: &Path, member: Option<&Path>) -> Result<Layered> {
         Ok(index) => index,
         Err(e) => {
             out.notes.push(format!(
-                "member store ignored: parse {}: {e}",
-                path.display()
+                "member store ignored: parse {}: {}",
+                path.display(),
+                escaped_line(&e.to_string())
             ));
             return Ok(out);
         }

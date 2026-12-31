@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// One reviewed skill.
@@ -73,7 +73,7 @@ struct File {
 pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let file: File = toml::from_str(&text)
-        .map_err(|e| anyhow!(escaped(&e.to_string())))
+        .map_err(|e| crate::text::toml_error(&e))
         .with_context(|| format!("parse {}", path.display()))?;
     let mut names = std::collections::BTreeSet::new();
     for e in &file.skill {
@@ -100,21 +100,6 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
         }
     }
     Ok(file.skill)
-}
-
-/// `text` with its control characters, except line ends, written as escapes.
-/// A parse error quotes the line it stopped at, and a terminal would act on
-/// what that line holds.
-fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() && c != '\n' {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// Names a store keeps for its own files, which no skill may take.
@@ -225,6 +210,8 @@ impl Index {
     pub(crate) fn read(store: &Path) -> Result<Self> {
         let path = store.join("index.json");
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
+        serde_json::from_str(&text)
+            .map_err(|e| anyhow::Error::msg(crate::text::escaped_line(&e.to_string())))
+            .with_context(|| format!("parse {}", path.display()))
     }
 }
