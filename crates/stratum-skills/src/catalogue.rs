@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// One reviewed skill.
@@ -72,14 +72,16 @@ struct File {
 /// When the file cannot be read or parsed, or fails a check.
 pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let file: File = toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+    let file: File = toml::from_str(&text)
+        .map_err(|e| anyhow!(escaped(&e.to_string())))
+        .with_context(|| format!("parse {}", path.display()))?;
     let mut names = std::collections::BTreeSet::new();
     for e in &file.skill {
         if !names.insert(e.name.as_str()) {
             bail!("{}: named twice", e.name);
         }
         if let Err(why) = check_name(&e.name) {
-            bail!("{}: not a valid skill name ({why})", e.name);
+            bail!("{:?}: not a valid skill name ({why})", e.name);
         }
     }
     for e in &file.skill {
@@ -98,6 +100,21 @@ pub(crate) fn load(path: &Path) -> Result<Vec<Entry>> {
         }
     }
     Ok(file.skill)
+}
+
+/// `text` with its control characters, except line ends, written as escapes.
+/// A parse error quotes the line it stopped at, and a terminal would act on
+/// what that line holds.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Names a store keeps for its own files, which no skill may take.

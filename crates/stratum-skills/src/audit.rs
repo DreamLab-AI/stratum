@@ -18,6 +18,7 @@ use regex::Regex;
 use serde::Serialize;
 use walkdir::WalkDir;
 
+use crate::build::quoted;
 use crate::stdlib::PYTHON_STDLIB;
 
 /// What the audit found for one skill directory.
@@ -86,7 +87,7 @@ pub(crate) fn audit_root(root: &Path) -> Result<Vec<SkillAudit>> {
 pub(crate) fn audit_skill(dir: &Path) -> Result<SkillAudit> {
     let skill_md = dir.join("SKILL.md");
     let text =
-        fs::read_to_string(&skill_md).with_context(|| format!("read {}", skill_md.display()))?;
+        fs::read_to_string(&skill_md).with_context(|| format!("read {}", quoted(&skill_md)))?;
     let mut a = SkillAudit {
         dir: dir
             .file_name()

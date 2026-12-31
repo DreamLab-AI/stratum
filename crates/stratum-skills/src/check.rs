@@ -543,6 +543,19 @@ fn mcp_sse(url: &str) -> Result<String> {
     }
 }
 
+/// `text` for one cell of a table. A requirement is written as its catalogue
+/// or a server gave it, so nothing in it may end the row or reach the terminal
+/// as a control character.
+fn cell(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '|' => '/',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// The report as a Markdown table, unavailable skills first.
 pub(crate) fn markdown(r: &Report) -> String {
     let mut s = String::new();
@@ -565,9 +578,10 @@ pub(crate) fn markdown(r: &Report) -> String {
         for (n, p) in probes {
             let _ = writeln!(
                 s,
-                "| {n} | {} | {} |",
+                "| {} | {} | {} |",
+                cell(n),
                 if p.ok { "yes" } else { "**no**" },
-                p.detail.replace('|', "/")
+                cell(&p.detail)
             );
         }
         s.push('\n');
@@ -590,7 +604,7 @@ pub(crate) fn markdown(r: &Report) -> String {
             " {} | {} | {} |",
             if x.tier0 { "yes" } else { "" },
             if x.available { "yes" } else { "**no**" },
-            x.missing.join("; ").replace('|', "/")
+            cell(&x.missing.join("; "))
         );
     }
     s
