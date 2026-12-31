@@ -1,0 +1,7 @@
+USER root
+RUN export PATH=/usr/sbin:/sbin:$PATH; apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+RUN set -eu; dir=$(mktemp -d); cd "$dir"; \
+    printf '#include <stdio.h>\nint main(void) { return puts("musl") < 0; }\n' > check.c; \
+    x86_64-linux-musl-gcc -static -o check check.c; test "$(./check)" = musl; \
+    cd /; rm -r "$dir"

@@ -1,0 +1,9 @@
+USER root
+RUN export PATH=/usr/sbin:/sbin:$PATH; apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends btop gdb linux-perf lld mold ninja-build valgrind && rm -rf /var/lib/apt/lists/*
+RUN set -eu; . /etc/stratum/toolchain.env; \
+    export CARGO_HOME=/tmp/build-tools-home CARGO_TARGET_DIR=/tmp/build-tools-target; \
+    cargo install --locked --root /usr/local --version =0.9.155 cargo-nextest; \
+    rm -rf /tmp/build-tools-home /tmp/build-tools-target
+USER 65532:65532
+RUN set -eu; mold --version; ld.lld --version; ninja --version; gdb --version; valgrind --version; btop --version; \
+    test -x /usr/bin/perf; cargo nextest --version
