@@ -91,6 +91,18 @@ impl Fixture {
     }
 }
 
+impl Drop for Fixture {
+    /// `build` makes the skills in its store read-only, and a directory
+    /// nobody may write to cannot be emptied.
+    fn drop(&mut self) {
+        Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(self.tmp.path())
+            .status()
+            .ok();
+    }
+}
+
 fn all(out: &Output) -> String {
     format!(
         "{}{}",
