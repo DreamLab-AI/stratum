@@ -8,7 +8,7 @@ dir=$(dirname "$0")
 declare -A selected=()
 for option in "$@"; do
     case "$option" in
-        cuda|nsight|android|xvfb|cargo-deny) selected[$option]=1 ;;
+        cuda|nsight|android|xvfb|cargo-deny|musl|build-tools) selected[$option]=1 ;;
         *) echo "Unknown Workhorse option: $option" >&2; exit 64 ;;
     esac
     [[ -f $dir/$option ]] || { echo "missing part: $dir/$option" >&2; exit 66; }
@@ -21,7 +21,7 @@ if [[ -v selected[nsight] && ! -v selected[cuda] ]]; then
     echo "nsight requires cuda" >&2
     exit 64
 fi
-for option in cuda nsight xvfb android cargo-deny; do
+for option in cuda nsight xvfb android cargo-deny musl build-tools; do
     if [[ -v selected[$option] ]]; then
         printf '\n# Workhorse option: %s\n' "$option" >> "$file"
         cat "$dir/$option" >> "$file"
