@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use walkdir::WalkDir;
@@ -127,9 +127,11 @@ pub(crate) fn references_in(path: &Path) -> BTreeSet<String> {
 }
 
 /// The top-level store entry a path is in, following symlinks outside the
-/// store into it.
+/// store into it. A path with `..` is resolved first: its beginning does not
+/// say where it leads.
 fn store_entry(store: &Path, path: &Path) -> Result<String> {
-    let resolved = if path.starts_with(store) {
+    let climbs = path.components().any(|c| c == Component::ParentDir);
+    let resolved = if path.starts_with(store) && !climbs {
         path.to_path_buf()
     } else {
         fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?
@@ -191,5 +193,22 @@ mod tests {
         );
         scan(text.as_bytes(), &mut refs);
         assert_eq!(refs.into_iter().collect::<Vec<_>>(), [a]);
+    }
+
+    #[test]
+    fn a_path_that_climbs_is_resolved_before_its_entry_is_taken() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonicalize");
+        let store = root.join("store");
+        for dir in ["store/one/bin", "store/two", "outside"] {
+            fs::create_dir_all(root.join(dir)).expect("create");
+        }
+        let entry = |path: &str| store_entry(&store, &store.join(path));
+        assert_eq!(entry("one/bin").expect("inside"), "one");
+        assert_eq!(entry("one/bin/..").expect("inside"), "one");
+        assert_eq!(entry("one/../two").expect("inside"), "two");
+        for outside in ["..", "../outside", "one/../../outside", "one/.."] {
+            assert!(entry(outside).is_err(), "{outside}");
+        }
     }
 }
