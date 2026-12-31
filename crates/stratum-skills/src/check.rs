@@ -595,7 +595,7 @@ pub(crate) fn markdown(r: &Report) -> String {
     let mut rows: Vec<&SkillResult> = r.skills.iter().collect();
     rows.sort_by_key(|x| (x.available, x.name.clone()));
     for x in rows {
-        let _ = write!(s, "| {} |", x.name);
+        let _ = write!(s, "| {} |", cell(&x.name));
         if let Some(origin) = x.origin.filter(|_| with_origin) {
             let _ = write!(s, " {} |", origin.as_str());
         }

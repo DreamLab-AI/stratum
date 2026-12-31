@@ -101,6 +101,11 @@ fn all(out: &Output) -> String {
 
 /// `out` shows the hostile text, whole and as escapes.
 fn assert_safe(case: &str, out: &Output) {
+    assert_shown(case, out, SHOWN);
+}
+
+/// `out` holds `shown`, no control character and no forged line.
+fn assert_shown(case: &str, out: &Output, shown: &str) {
     let all = all(out);
     assert!(
         !all.contains(|c: char| c.is_control() && c != '\n'),
@@ -111,7 +116,7 @@ fn assert_safe(case: &str, out: &Output) {
             .all(|line| !line.trim_start().starts_with("FORGED")),
         "{case}: {all:?}"
     );
-    assert!(all.contains(SHOWN), "{case}: {all:?}");
+    assert!(all.contains(shown), "{case}: {all:?}");
 }
 
 #[test]
@@ -339,4 +344,140 @@ fn the_json_of_audit_escapes_the_upper_control_characters_and_keeps_the_value() 
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(value[0]["description"], said);
     }
+}
+
+#[test]
+fn project_escapes_the_line_of_a_codex_config_it_cannot_read() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.path("home/.codex")).expect("mkdir");
+    f.write(
+        "home/.codex/config.toml",
+        "x = \"\u{1b}[31mx\u{9b}31m\" bad\n",
+    );
+    let out = f.project(&[]);
+    assert!(!out.status.success());
+    assert_shown("config.toml", &out, r#"x = "\u{1b}[31mx\u{9b}31m" bad"#);
+}
+
+#[test]
+fn project_escapes_what_its_ledger_says() {
+    let f = Fixture::new();
+    for (case, ledger) in [
+        ("schema", format!(r#"{{"schema":"{HOSTILE}"}}"#)),
+        (
+            "unknown field",
+            format!(r#"{{"schema":"stratum-ledger/1","{HOSTILE}":1}}"#),
+        ),
+    ] {
+        f.write("ledger.json", &ledger);
+        let out = f.project(&[]);
+        assert!(!out.status.success(), "{case}");
+        assert_safe(case, &out);
+    }
+}
+
+#[test]
+fn tool_filter_escapes_the_error_of_a_server() {
+    let f = Fixture::new();
+    f.write(
+        "groups.toml",
+        "schema = \"stratum-tool-groups/1\"\n[group.g]\ntools = [\"a\"]\n",
+    );
+    f.write(
+        "server.sh",
+        &format!(
+            "read a\ncat <<'END'\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-1,\"message\":\"{HOSTILE}\"}}}}\nEND\nread b\n"
+        ),
+    );
+    let out = f.run(&[
+        "tool-filter",
+        "--tools",
+        "groups.toml",
+        "--audit",
+        "--",
+        "/bin/sh",
+        "server.sh",
+    ]);
+    assert!(!out.status.success());
+    // JSON has its own escapes below U+0020 and leaves U+009B as it is.
+    assert_shown("error", &out, r"\u001b[31mx\u{9b}31m\nFORGED");
+}
+
+#[test]
+fn bundle_escapes_the_names_in_its_tools_file() {
+    let f = Fixture::new();
+    f.write("Dockerfile.in", "# @LAYERS@\n");
+    let layer = format!("[[layer]]\nname = \"l{HOSTILE}\"\ntools = []\n");
+    for (case, tools, flag, shown) in [
+        ("layer", layer.clone(), None, "layer 01-l"),
+        (
+            "not found",
+            format!("[[layer]]\nname = \"l\"\ntools = [\"no{HOSTILE}\"]\n"),
+            None,
+            "not found: no",
+        ),
+        (
+            "prune list ignored",
+            format!("{layer}prune_env = [\"torch\"]\n"),
+            Some("--keep-gpu-packages"),
+            "layer l",
+        ),
+        (
+            "required",
+            format!("required = [\"no{HOSTILE}\"]\nlayer = []\n"),
+            None,
+            "missing required tool no",
+        ),
+        (
+            "extra",
+            format!("{layer}[extra]\nfiles = [\"/no{HOSTILE}\"]\n"),
+            None,
+            "extra file missing: /no",
+        ),
+    ] {
+        f.write("tools.toml", &tools);
+        let mut args = vec![
+            "bundle",
+            "--tools",
+            "tools.toml",
+            "--template",
+            "Dockerfile.in",
+            "--out",
+            "context",
+        ];
+        args.extend(flag);
+        assert_shown(case, &f.run(&args), &format!("{shown}{SHOWN}"));
+    }
+}
+
+#[test]
+fn a_name_in_the_index_of_the_reviewed_store_is_safe_to_print() {
+    let f = Fixture::new();
+    let entry = |name: &str, command: &str| {
+        format!(
+            r#"{{"name":"{name}{HOSTILE}","digest":"sha256:0","provenance":"node:x","origin":"reviewed","class":"prompt","tier0":true,"description":"d","commands":[{command}],"sidecars":[],"mcp":[],"credentials":[],"egress_hosts":[],"skill_md_bytes":1}}"#
+        )
+    };
+    f.write(
+        "store/index.json",
+        &format!(
+            r#"{{"version":1,"skills":[{},{}]}}"#,
+            entry("here", ""),
+            entry("gone", r#""no-such-command""#)
+        ),
+    );
+    let out = f.run(&[
+        "check",
+        "--store",
+        "store",
+        "--mcp",
+        "mcp.json",
+        "--sidecars",
+        "sockets",
+    ]);
+    // In a table a control character is a space.
+    assert_shown("check", &out, "| here [31mx 31m FORGED |");
+    let out = f.project(&[]);
+    assert_shown("linked", &out, &format!("tier 0 linked: here{SHOWN};"));
+    assert_shown("unavailable", &out, &format!("unavailable: gone{SHOWN};"));
 }

@@ -373,8 +373,10 @@ fn main() -> ExitCode {
     match run(Cli::parse().cmd) {
         Ok(code) => code,
         Err(e) => {
-            // The same text a `main` that returns the error would print.
-            writeln!(io::stderr().lock(), "Error: {e:?}").ok();
+            // The text a `main` that returns the error would print, except
+            // that a cause can quote a file and is escaped.
+            let shown = text::escaped(&format!("{e:?}"));
+            writeln!(io::stderr().lock(), "Error: {shown}").ok();
             if e.downcast_ref::<member::StoreFull>().is_some() {
                 ExitCode::from(EXIT_STORE_FULL)
             } else {
@@ -717,12 +719,12 @@ fn run_project(paths: &project::Paths<'_>, sidecars: &Path, apps: &Path) -> Resu
         if out.linked.is_empty() {
             "none".to_owned()
         } else {
-            out.linked.join(", ")
+            text::escaped_line(&out.linked.join(", "))
         },
         if out.unavailable_tier0.is_empty() {
             "none".to_owned()
         } else {
-            out.unavailable_tier0.join(", ")
+            text::escaped_line(&out.unavailable_tier0.join(", "))
         },
         out.retired.len()
     )?;

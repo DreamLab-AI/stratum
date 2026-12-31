@@ -5,7 +5,8 @@
 //! them (ASCII, or U+007F to U+009F, which some terminals also obey) would
 //! act on the terminal, and a line end would start a line of its own in a
 //! log. These functions write them as escapes and leave all other text as
-//! it is.
+//! it is. The characters that change the direction of text (U+202A to U+202E,
+//! U+2066 to U+2069) are not control characters and are left as they are.
 
 use std::fmt::Write as _;
 
