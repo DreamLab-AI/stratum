@@ -95,6 +95,25 @@ ERR=$(cat -- "$T/err")
 if [[ $RC != 0 && $ERR == *"CLAUDE_SHA256 is set but claude was not found"* ]]; then pass pin_on_a_missing_tool_fails_the_bundle
 else fail pin_on_a_missing_tool_fails_the_bundle "rc=$RC err=$ERR"; fi
 
+# The slim bundle and Workhorse must agree on the release and digest.
+pin=$(sed -n 's/^    digest=//p' "$BUNDLE")
+url=$(sed -n 's/^    url=//p' "$BUNDLE")
+if [[ $pin =~ ^[0-9a-f]{64}$ && $url == https://github.com/DreamLab-AI/systemscape/releases/download/* ]] &&
+    grep -Fqx "ADD --checksum=sha256:$pin --chmod=0755 $url /usr/local/bin/systemscape" "$REPO/deploy/Dockerfile.workspace.workhorse"; then
+    pass systemscape_pins_match
+else fail systemscape_pins_match; fi
+
+# A corrupt download must fail before the new binary is ever executed.
+mkdir -p "$T/fakebin"
+cat >"$T/fakebin/curl" <<'CURL'
+#!/bin/bash
+printf 'wrong bytes' >"${!#}"
+CURL
+chmod 0755 "$T/fakebin/curl"
+bundle SYSTEMSCAPE_BIN= PATH="$T/fakebin:$PATH"
+if [[ $RC != 0 && $ERR == *"systemscape sha256 mismatch"* ]]; then pass corrupt_systemscape_rejected
+else fail corrupt_systemscape_rejected "rc=$RC err=$ERR"; fi
+
 # An unresolvable Nix store reference in the ELF headers fails the bundle.
 mkdir -p "$T/fakebin"
 cat >"$T/fakebin/readelf" <<'RE'

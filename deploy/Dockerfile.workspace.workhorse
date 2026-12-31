@@ -143,6 +143,10 @@ COPY usr/local/bin/ /usr/local/bin/
 COPY etc/stratum/ /etc/stratum/
 COPY --from=meta /out/bin/ /usr/local/bin/
 COPY --from=meta /out/share/ /usr/local/share/
+# Static monitor, independent of the host's Rust and Nix versions. Remove
+# the old PATH entry when importing an older toolchain image.
+ADD --checksum=sha256:2d41e99ca799cdc5fb869819a38bd7ba7e54e48c1c0ce2a040d33c41cbd17dc1 --chmod=0755 https://github.com/DreamLab-AI/systemscape/releases/download/v0.6.0/systemscape-x86_64-unknown-linux-musl /usr/local/bin/systemscape
+RUN rm -f /opt/stratum/bin/systemscape
 # An image with meta needs the groups file its profile feature names.
 RUN test "${WITH_META}" = 0 \
  || { test -x /usr/local/bin/meta-mcp && test -f /etc/stratum/meta-tools.toml; } \
@@ -197,9 +201,12 @@ RUN set -eu; \
     for tool in stratum-ws-bridge stratum-floor stratum-recall stratum-sessions stratum-skills; do \
         "$tool" --help >/dev/null; \
     done; \
-    for tool in codebase-memory-mcp claude codex agy opencode systemscape cargo rustc node python3; do \
+    for tool in codebase-memory-mcp claude codex agy opencode cargo rustc node python3; do \
         test -x "/opt/stratum/bin/$tool"; \
     done; \
+    test "$(command -v systemscape)" = /usr/local/bin/systemscape; \
+    test "$(systemscape --version)" = "systemscape 0.6.0"; \
+    test "$(systemscape --renderers)" = "ansi tgk"; \
     . /etc/stratum/toolchain.env; \
     cargo --version && rustc --version && node --version && python3 --version && \
     psql --version && shellcheck --version

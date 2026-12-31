@@ -13,7 +13,9 @@
 # argument) to build one, or a path to override the build. The attach script
 # opens the declared tabs (etc/sessions.toml) with stratum-sessions.
 #
-# Harness binaries (claude, codex, agy, opencode, systemscape)
+# Systemscape defaults to the verified static release. Explicit overrides
+# and checksum pins keep the local bundling path for offline operators.
+# Harness binaries (claude, codex, agy, opencode)
 # are taken from PATH. When `nix-store` is there, each
 # one's full runtime closure is copied, minus the harness packages
 # themselves. Without it, the Nix libraries a binary's interpreter and RUNPATH
@@ -121,6 +123,17 @@ for tool in claude codex agy opencode systemscape; do
   sha_var="${upper}_SHA256"
   override="${!override_var:-}"
   expected_sha="${!sha_var:-}"
+  if [[ $tool == systemscape && -z $override && -z $expected_sha ]]; then
+    url=https://github.com/DreamLab-AI/systemscape/releases/download/v0.6.0/systemscape-x86_64-unknown-linux-musl
+    digest=2d41e99ca799cdc5fb869819a38bd7ba7e54e48c1c0ce2a040d33c41cbd17dc1
+    dest="$OUT_DIR/bin/systemscape"
+    curl --fail --silent --show-error --location --proto '=https' --retry 3 "$url" -o "$dest"
+    [[ $(sha256sum <"$dest" | cut -d' ' -f1) == "$digest" ]] || die "systemscape sha256 mismatch"
+    chmod 0755 "$dest"
+    [[ $(timeout 5 "$dest" --renderers) == "ansi tgk" ]] || die "missing TGK renderer"
+    record_manifest "$tool" "$url" "$dest"
+    continue
+  fi
   if [ -n "$override" ]; then
     [ -x "$override" ] || die "$override_var=$override is not executable"
     bin_path="$override"

@@ -667,7 +667,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
 
   # Tab 0: System (systemscape or top)
   if [ -n "$VIEW_BIN" ]; then
-    SYS_CMD="exec $VIEW_BIN"
+    SYS_CMD="export SYSTEMSCAPE_RENDERER=\${SYSTEMSCAPE_RENDERER:-tgk}; exec $VIEW_BIN"
   else
     SYS_CMD="exec top"
   fi
@@ -685,7 +685,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
 
   # Tab 2: Activity (systemscape --activity or live workspace watcher)
   if [ -n "$VIEW_BIN" ]; then
-    ACT_CMD="exec $VIEW_BIN --activity"
+    ACT_CMD="export SYSTEMSCAPE_RENDERER=\${SYSTEMSCAPE_RENDERER:-tgk}; exec $VIEW_BIN --activity"
   else
     ACT_CMD="while :; do clear; echo \"=== Stratum Workspace Activity ===\"; ps -eo pid,pcpu,pmem,etime,comm --sort=-pcpu | head -20; sleep 3; done"
   fi
@@ -695,7 +695,7 @@ if ! tmux -u -S "$TMUX_SOCK" has-session -t "$SESSION" 2>/dev/null; then
 
   # Tab 3: Federation (systemscape --federation /run/telemetry across LAN peers)
   if [ -d /run/telemetry ] && [ -n "$VIEW_BIN" ]; then
-    FED_CMD="export SYSTEMSCAPE_FEDERATION_VIEW=3d; exec $VIEW_BIN --federation /run/telemetry"
+    FED_CMD="export SYSTEMSCAPE_RENDERER=\${SYSTEMSCAPE_RENDERER:-tgk}; export SYSTEMSCAPE_FEDERATION_VIEW=3d; exec $VIEW_BIN --federation /run/telemetry"
   else
     FED_CMD="while :; do clear; echo \"=== Stratum Federation Hardware Monitor ===\"; ls -la /run/telemetry 2>/dev/null || echo \"no /run/telemetry mount\"; sleep 3; done"
   fi

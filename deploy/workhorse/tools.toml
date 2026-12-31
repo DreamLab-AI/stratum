@@ -12,7 +12,7 @@
 # work with what was bundled.
 
 # The attach registry and default coding tabs need these commands.
-required = ["codebase-memory-mcp", "claude", "codex", "agy", "opencode", "systemscape", "cargo", "rustc", "node", "python3"]
+required = ["codebase-memory-mcp", "claude", "codex", "agy", "opencode", "cargo", "rustc", "node", "python3"]
 portable = true
 
 [[layer]]
@@ -59,7 +59,7 @@ tools = ["ontomark", "codebase-memory-mcp"]
 
 [[layer]]
 name = "harnesses"
-tools = ["claude", "codex", "agy", "opencode", "systemscape"]
+tools = ["claude", "codex", "agy", "opencode"]
 
 # Environment the toolchains expect, as on the bundling host; written into
 # the image as /etc/stratum/toolchain.env (values that are store paths are
