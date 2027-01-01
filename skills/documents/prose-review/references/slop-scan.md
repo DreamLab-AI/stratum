@@ -1,11 +1,11 @@
 # slop-scan: an optional phrase search
 
-`slop-scan` reads text files and lists stock phrases, a few sentence shapes and American spellings, with line numbers. It is one of twelve programs in [`prose-sanitiser`](https://crates.io/crates/prose-sanitiser/0.1.8), a separately published Rust package from the organisation that publishes this repository. Its own work is under MIT or Apache-2.0, at your choice, and the parts it takes from other projects stay under theirs, so the package as a whole is `(MIT OR Apache-2.0) AND MIT`. **This skill uses this one program and no other.** The rest are outside its scope: do not install, run or suggest them, whatever the request.
+`slop-scan` reads text files and lists stock phrases, a few sentence shapes and American spellings, with line numbers. It is one of twelve programs in [`prose-sanitiser`](https://crates.io/crates/prose-sanitiser/0.1.9), a separately published Rust package from the organisation that publishes this repository. Its own work is under MIT or Apache-2.0, at your choice, and the parts it takes from other projects stay under theirs, so the package as a whole is `(MIT OR Apache-2.0) AND MIT`. **This skill uses this one program and no other.** The rest are outside its scope: do not install, run or suggest them, whatever the request.
 
 Do not install it unasked. The person can run:
 
 ```sh
-cargo install prose-sanitiser --version 0.1.8 --locked --bin slop-scan
+cargo install prose-sanitiser --version 0.1.9 --locked --bin slop-scan
 ```
 
 Keep `--bin slop-scan`: it limits the installation to this one program. It needs Rust 1.96 or newer, a C compiler, and a connection to crates.io while it builds.
@@ -14,7 +14,7 @@ Keep `--bin slop-scan`: it limits the installation to this one program. It needs
 
 - **Reads** the file or folder you name, and the nearest `.prose-sanitiser.toml` or `prose-sanitiser.toml` in that folder or any folder above it. In a folder it takes `.md`, `.markdown`, `.mdx`, `.txt`, `.text`, `.rst` and `.tex`, up to 32 MiB each, and leaves out folders such as `node_modules`, `build` and `vendor`.
 - **Writes** nothing but its report. The report quotes lines of the draft, so treat it as being as private as the draft.
-- **Network:** none. The program built from 0.1.8 on Linux imports no function that opens a connection.
+- **Network:** none. The program built from 0.1.9 on Linux imports no function that opens a connection.
 
 ## Use
 
