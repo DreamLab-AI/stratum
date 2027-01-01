@@ -9,7 +9,9 @@ documentation a change affects. It does not decide whether a change is right.
 Sealmap is optional and is a separate program,
 <https://github.com/DreamLab-AI/sealmap>, not included here. On 29 December
 2026 crates.io held the crate `sealmap` at 0.4.0, published on 3 November 2026
-under MIT OR Apache-2.0, with its three earlier versions yanked. Confirm
+under MIT OR Apache-2.0, with its three earlier versions yanked. Since
+1 January 2027 it holds 0.4.1, the same program with library versions that
+have security fixes, and 0.4.0 is to be yanked. Confirm
 `sealmap --version` before relying on it. Of the commands below, `dense`,
 `resolve` and `pack --diff` were run with 0.4.0 on a made-up crate that had
 no authored topics, so the last selected nothing; `pack` with a topic id and
