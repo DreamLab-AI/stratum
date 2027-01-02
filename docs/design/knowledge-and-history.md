@@ -8,6 +8,8 @@ Scope local membership by (node DID, tenant DID). Use the tenant DID in pod bind
 
 ## User history (R16, after Step 5)
 
+*Parked as [D41](ADR.md#d41-pod-history), 2 January 2027.*
+
 Git marks, Blocktrails verification and owner rollback are design notes. They were moved out of Step 5 (decision Q7 in [the Step 5 contract](../expectations/step-5.md#decision-record)) and are scheduled as their own slice after it, because they need a pod server build with history, which none of Step 5's slices (5a to 5d) needs. Current sync and governance use opaque resource revisions, content digests and conditional writes. HP iterations can proceed with Git history disabled.
 
 The native marker commits covered resource writes in a Git-backed pod and attributes the commit to the authenticated writer DID. Its PROV-O sidecar and commit lookup connect the write to a resource. The current pod source calls the marker after a successful LDP write and records provenance on a best-effort basis. A successful save can therefore lack a mark. Build features, a Git-backed pod and runtime policy matter. A Git author field by itself is insufficient evidence of a signed approval. [Write hook](https://github.com/DreamLab-AI/solid-pod-rs/blob/main/crates/solid-pod-rs-server/src/lib.rs) · [Git marker](https://github.com/DreamLab-AI/solid-pod-rs/blob/main/crates/solid-pod-rs-git/src/mark.rs) · [Provenance handlers](https://github.com/DreamLab-AI/solid-pod-rs/blob/main/crates/solid-pod-rs-server/src/handlers/prov.rs)

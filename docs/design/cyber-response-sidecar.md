@@ -4,6 +4,8 @@ Proposed 23 December 2026. The Stratum implementation record for VisionFlow [ADR
 
 **Status, 23 December 2026.** Decision: proposed. Implementation: manifest and probe contract drafted in [`sidecars/stratum-cyber-response/`](../../sidecars/stratum-cyber-response/); no Rust binary, provider broker or HUD route is built. Activation: inactive; a fresh Stratum node ships with an empty optional catalogue and zero core change.
 
+**Owner decision, 2 January 2027:** not proceeding. The scaffold is kept as a parked contract.
+
 ## Problem
 
 VisionFlow ADR-2028 specifies an *Uplink*-inspired, pick-up-and-play, federated, certified-only cyber-response platform built for the modern threat landscape (AI-accelerated intrusions, token/NHI theft, prompt injection embedded in attacker telemetry, log tampering, encrypted C2 and responder impersonation).

@@ -6,6 +6,8 @@
 
 **Draft proposal. Not agreed, not built.** Nothing here exists in the code. It extends D05 (runtime behind the runner), D15 (workspace profile) and D17 (mounts), and is constrained by D12 (operator trust). It is separate from [D28](browser-client.md), which concerns the browser a human uses to reach Stratum, not a browser the member's agents drive.
 
+**Owner decision, 2 January 2027:** parked. Not built.
+
 ### The problem
 
 A member's agents need a real browser. They need automation over MCP and DevTools, a display the human can watch and take over, and a persistent profile with extensions installed. The browser also has to reach the member's own dev servers, which run inside the workspace, and the workspace has no network (`network none`).

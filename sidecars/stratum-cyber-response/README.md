@@ -1,6 +1,6 @@
 # `stratum-cyber-response` (D21 sidecar package — contract scaffold)
 
-Status: **proposed contract scaffold** (`D35`, VisionFlow `ADR-2028`, `cyber-response/1`). No Rust crate or OCI image is built yet.
+Status: **not proceeding; parked contract scaffold** (owner decision, 2 January 2027; `D35`, VisionFlow `ADR-2028`, `cyber-response/1`). No Rust crate or OCI image is built yet.
 
 ![Animated overview of the stratum-cyber-response sidecar HUD and dual-signature containment flow.](cyber-response-hud.svg)
 
