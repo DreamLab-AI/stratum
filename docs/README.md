@@ -36,6 +36,7 @@ Pages are grouped here by what the reader is trying to do. Dated records and rev
 - [Extensions](design/extensions.md): the contract for independently installed packages.
 - [Agentbox retirement](design/agentbox-retirement.md): decisions D22 and D23 and the plan written on 16 December 2026 for retiring the earlier fleet. Agentbox is retired; the outcome of its cutover checks is not recorded here.
 - [Host services for a member](design/host-reconciler.md): a draft decision for one host command per member.
+- [Changing a node's administrator](design/administrator-change.md): a proposed decision, not agreed and not built.
 - [A departed member's host services](design/member-retirement.md): a draft decision for retiring them after a purge.
 - [D34, a browser for each member](design/member-browser.md): a draft proposal for one runner-owned browser container per member.
 - [Agent runtime](design/agent-runtime.md): tenants, agents, harnesses and model providers.
