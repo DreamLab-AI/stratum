@@ -10,6 +10,7 @@
 //! | `peer` | the Step 4e peer signer, included as is |
 //! | `backups` | FR25 to FR32: the backups the node holds, listed and deleted |
 //! | `hold` | FR2, FR4 and the apply rule: the wrap path, the release route, the hold across a restart |
+//! | `receipts` | DR4 to DR15 of the delivery receipts (D07, `docs/expectations/federation-receipts.md`) |
 //! | `relay` | FR1 and FR3 against a counting listener; FR6 on two nodes, an in-process relay, a backup and a restore |
 
 #[path = "../step2/common.rs"]
@@ -27,4 +28,5 @@ mod peer;
 
 mod backups;
 mod hold;
+mod receipts;
 mod relay;

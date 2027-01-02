@@ -51,13 +51,10 @@ fn step6_copy() -> Fixture {
 }
 
 /// Copies fixture `name` into a fresh private directory as a `0600` file.
-fn fixture_copy(name: &str, sha256: &str) -> Fixture {
+pub(crate) fn fixture_copy(name: &str, sha256: &str) -> Fixture {
     let bytes = std::fs::read(fixture_path(name)).expect("read fixture");
     let digest = hex::encode(sha2::Sha256::digest(&bytes));
-    assert_eq!(
-        digest, sha256,
-        "{name} is the one written by 0.1.0-alpha.12"
-    );
+    assert_eq!(digest, sha256, "{name} is the one committed");
     let fx = fixture();
     std::fs::write(&fx.path, &bytes).expect("copy fixture");
     std::fs::set_permissions(&fx.path, std::fs::Permissions::from_mode(0o600))
@@ -65,7 +62,7 @@ fn fixture_copy(name: &str, sha256: &str) -> Fixture {
     fx
 }
 
-fn schema_version(path: &Path) -> i64 {
+pub(crate) fn schema_version(path: &Path) -> i64 {
     raw(path)
         .query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -76,10 +73,10 @@ fn schema_version(path: &Path) -> i64 {
 }
 
 /// One audit row: sequence, record, previous hash, hash.
-type AuditRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+pub(crate) type AuditRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Every audit row, byte for byte.
-fn audit_rows(path: &Path) -> Vec<AuditRow> {
+pub(crate) fn audit_rows(path: &Path) -> Vec<AuditRow> {
     let conn = raw(path);
     let mut statement = conn
         .prepare("SELECT seq, record, prev_hash, hash FROM audit ORDER BY seq")
@@ -177,9 +174,9 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     // Slice 2 adds schema 8 and slice 3 schema 9; an alpha.12 file is taken
     // through all of them in the one transaction, and the one record names
     // where it started and where it ended.
-    assert_eq!(DB_SCHEMA_VERSION, 11, "schema 11");
-    assert_eq!(store.schema_version(), 11, "current schema");
-    assert_eq!(schema_version(&fx.path), 11, "stored version");
+    assert_eq!(DB_SCHEMA_VERSION, 12, "schema 12");
+    assert_eq!(store.schema_version(), 12, "current schema");
+    assert_eq!(schema_version(&fx.path), 12, "stored version");
 
     // One `store.migrated` record, appended to an unchanged chain.
     let audit_after = audit_rows(&fx.path);
@@ -203,7 +200,7 @@ fn sj29_an_alpha_12_database_opens_at_schema_7_and_keeps_every_installation() {
     assert_eq!(migrated.len(), 1, "one store.migrated record");
     assert_eq!(migrated[0].actor(), Actor::System, "actor");
     assert_eq!(migrated[0].detail()["from"], "6", "from");
-    assert_eq!(migrated[0].detail()["to"], "11", "to");
+    assert_eq!(migrated[0].detail()["to"], "12", "to");
     let after_tail = store
         .verify_audit()
         .expect("chain valid after the migration");
@@ -395,7 +392,7 @@ fn sj29_a_file_one_schema_newer_is_refused_unchanged() {
 }
 
 /// Every table of the file with its columns, in schema order.
-fn tables(path: &Path) -> Vec<(String, Vec<String>)> {
+pub(crate) fn tables(path: &Path) -> Vec<(String, Vec<String>)> {
     let conn = raw(path);
     let mut statement = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
@@ -416,7 +413,7 @@ fn tables(path: &Path) -> Vec<(String, Vec<String>)> {
 
 /// Every row of `table`, each of `columns` rendered as an SQL literal, in
 /// a fixed order.
-fn rows(path: &Path, table: &str, columns: &[String]) -> Vec<String> {
+pub(crate) fn rows(path: &Path, table: &str, columns: &[String]) -> Vec<String> {
     let conn = raw(path);
     let quoted = columns
         .iter()

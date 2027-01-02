@@ -12,6 +12,10 @@
 //!   retention) is refused before it is unwrapped: a pruned message can never
 //!   come back as new. The cost is that a node offline for longer than the
 //!   window loses what was sent to it in that time.
+//! - Delivery receipts (D07): each pass of the outbox worker first queues
+//!   the receipts due for messages this node committed
+//!   ([`queue_due_receipts`]), and a receipt that arrives moves the message
+//!   it names to `committed` ([`accept_receipt`]).
 //! - The signer (issue #90). The subscriptions start once the signer has
 //!   answered, waiting at most [`SIGNER_WAIT`]. An unwrap that fails because
 //!   the signer is unavailable (its socket cannot be reached, or it answers
@@ -37,11 +41,14 @@ use std::time::Duration;
 
 use rustls::ClientConfig;
 use stratum_node_core::{
-    DidNostr, PeerState, SignedEvent, UnixTime, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
+    is_receipted_kind, DidNostr, PeerState, SignedEvent, UnixTime, FEDERATION_RECEIPT_CONTENT,
+    FEDERATION_RECEIPT_KIND, MEMORY_ANSWER_KIND, MEMORY_REQUEST_KIND,
 };
 use stratum_signer::client::ClientError;
-use stratum_signer::wire::{codes, FederationUnwrapResponse};
-use stratum_store::{InboxCommit, NamedRecipient, NewInboxMessage};
+use stratum_signer::wire::{codes, FederationUnwrapResponse, FederationWrapRequest};
+use stratum_store::{
+    DueReceipt, InboxCommit, NamedRecipient, NewInboxMessage, NewOutboxMessage, ReceiptCommit,
+};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -514,6 +521,7 @@ async fn run_outbox(app: App, tls: Arc<ClientConfig>) {
         if *shutdown.borrow() {
             return;
         }
+        queue_due_receipts(&app).await;
         deliver_due(&app, &tls).await;
         tokio::select! {
             () = until_shutdown(shutdown.clone()) => return,
@@ -522,6 +530,85 @@ async fn run_outbox(app: App, tls: Arc<ClientConfig>) {
         }
         if *shutdown.borrow_and_update() {
             return;
+        }
+    }
+}
+
+/// Most receipts queued in one pass of the outbox worker, as many as the
+/// messages it sends in one.
+const RECEIPT_BATCH: usize = 32;
+
+/// Queues the delivery receipts that are due (D07), each wrapped by the
+/// signer without the core lock. While egress is off or the node is held
+/// after a restore none is made. A failure ends the pass and leaves the rest
+/// due, so the next pass tries again.
+pub(crate) async fn queue_due_receipts(app: &App) {
+    let due = {
+        let core = app.core();
+        if !core.runtime.federation_allowed() {
+            return;
+        }
+        match core.store.due_federation_receipts(RECEIPT_BATCH) {
+            Ok(due) => due,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to read the federation receipts due");
+                return;
+            }
+        }
+    };
+    for receipt in due {
+        let worker = app.clone();
+        let queued = tokio::task::spawn_blocking(move || queue_receipt(&worker, &receipt)).await;
+        if !matches!(queued, Ok(true)) {
+            return;
+        }
+    }
+}
+
+/// The receipt for `due`: the two tags and a fixed word, and nothing of the
+/// message.
+fn receipt_rumor(due: &DueReceipt, now: UnixTime) -> FederationWrapRequest {
+    FederationWrapRequest {
+        peer: due.sender,
+        kind: FEDERATION_RECEIPT_KIND,
+        tags: vec![
+            vec!["p".to_owned(), due.sender.to_hex()],
+            vec!["e".to_owned(), due.rumor_id.clone()],
+        ],
+        content: FEDERATION_RECEIPT_CONTENT.to_owned(),
+        created_at: now,
+    }
+}
+
+/// Wraps and queues one receipt; `false` when it could not be.
+fn queue_receipt(app: &App, due: &DueReceipt) -> bool {
+    let now = app.clock.now();
+    let wrapped = match app.signer.wrap_federation(&receipt_rumor(due, now)) {
+        Ok(wrapped) => wrapped,
+        Err(err) => {
+            tracing::warn!(error = %err, "federation receipt: signer wrap failed; will retry");
+            return false;
+        }
+    };
+    let Ok(wrap_json) = serde_json::to_string(&wrapped.wrap) else {
+        return false;
+    };
+    let msg = NewOutboxMessage {
+        rumor_id: wrapped.rumor_id,
+        peer: due.sender,
+        kind: FEDERATION_RECEIPT_KIND,
+        wrap_json,
+    };
+    let mut core = app.core();
+    // Egress may have gone off while the signer worked.
+    if !core.runtime.federation_allowed() {
+        return false;
+    }
+    match core.store.queue_federation_receipt(due, &msg, now) {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(peer = %due.sender, error = %err, "federation receipt not queued");
+            false
         }
     }
 }
@@ -764,7 +851,8 @@ async fn run_inbox_processor(app: App, mut in_rx: mpsc::Receiver<SignedEvent>) {
 
 /// Takes one inbound wrap as the relay subscription delivers it: refuses
 /// it past the replay window, unwraps it in the signer, commits it to the
-/// inbox and, for a memory request (Step 4e) that passes the node's own
+/// inbox (a delivery receipt goes to the outbox row it names instead) and,
+/// for a memory request (Step 4e) that passes the node's own
 /// checks, returns the work of answering it.
 ///
 /// While the signer is unavailable ([`signer_unavailable`]) the wrap is
@@ -846,8 +934,12 @@ pub(crate) async fn receive(app: &App, wrap: SignedEvent) -> Option<RequestWork>
 /// acted on is the rumor's own: the inbox row of a memory kind holds none.
 fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork> {
     let rumor = unwrapped.rumor;
-    let recipient_member = named_recipient(&rumor.tags);
     let now = app.clock.now();
+    if rumor.kind == FEDERATION_RECEIPT_KIND {
+        accept_receipt(app, unwrapped.sender, &rumor.tags, now);
+        return None;
+    }
+    let recipient_member = named_recipient(&rumor.tags);
     let msg = NewInboxMessage {
         sender: unwrapped.sender,
         recipient: app.node_did,
@@ -866,6 +958,10 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
                 kind = entry.kind,
                 "committed inbound federation message"
             );
+            if is_receipted_kind(msg.kind) {
+                // A receipt may be due: the worker looks now.
+                app.federation_wake.notify_waiters();
+            }
             if msg.kind == MEMORY_REQUEST_KIND {
                 return answer::admit(app, msg.sender, &msg.rumor_id, msg.content, now);
             }
@@ -901,6 +997,51 @@ fn accept(app: &App, unwrapped: FederationUnwrapResponse) -> Option<RequestWork>
         _ => {}
     }
     None
+}
+
+/// Acts on a verified delivery receipt from `sender` (D07). Only the store's
+/// own answer changes anything; a receipt that matches no waiting message
+/// is dropped, as a relay replays what it holds on every reconnect.
+fn accept_receipt(app: &App, sender: DidNostr, tags: &[Vec<String>], now: UnixTime) {
+    let taken = app
+        .core()
+        .store
+        .accept_federation_receipt(sender, receipted_message(tags), now);
+    match taken {
+        Ok(ReceiptCommit::Committed(entry)) => {
+            tracing::info!(
+                peer = %sender,
+                rumor_id = %entry.rumor_id,
+                "federation message committed by the peer"
+            );
+        }
+        Ok(ReceiptCommit::Rejected { reason }) => {
+            tracing::debug!(%sender, reason, "rejected federation receipt");
+            count_rejection(app, sender, reason, now);
+        }
+        Ok(_) => tracing::debug!(%sender, "federation receipt for no waiting message"),
+        Err(err) => {
+            tracing::warn!(%sender, error = %err, "failed to record a federation receipt");
+        }
+    }
+}
+
+/// The message a receipt names: the value of its one `e` tag, which must be
+/// a rumor ID (64 lower-case hex digits). `None` for no tag, several, or
+/// one that is not exactly a name and an ID.
+fn receipted_message(tags: &[Vec<String>]) -> Option<&str> {
+    let mut named = tags
+        .iter()
+        .filter(|tag| tag.first().is_some_and(|name| name == "e"));
+    let (Some(tag), None) = (named.next(), named.next()) else {
+        return None;
+    };
+    match tag.as_slice() {
+        [_, id] if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
+            Some(id)
+        }
+        _ => None,
+    }
 }
 
 /// The member a rumor's `recipient_member` tag names. The tag must be exactly
@@ -981,6 +1122,32 @@ pub(crate) fn flush_rejections(app: &App) {
     let now = app.clock.now();
     for due in app.federation_rejections.due(now) {
         write_rejections(app, &due, now);
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::receipted_message;
+
+    #[test]
+    fn a_receipt_names_exactly_one_message() {
+        let id = "ab".repeat(32);
+        let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let p = tag(&["p", &id]);
+        assert_eq!(
+            receipted_message(&[p.clone(), tag(&["e", &id])]),
+            Some(id.as_str())
+        );
+        for bad in [
+            vec![p],
+            vec![tag(&["e", &id]), tag(&["e", &id])],
+            vec![tag(&["e"])],
+            vec![tag(&["e", &id, "wss://relay.example"])],
+            vec![tag(&["e", &id.to_uppercase()])],
+            vec![tag(&["e", &id[..62]])],
+        ] {
+            assert_eq!(receipted_message(&bad), None, "{bad:?}");
+        }
     }
 }
 

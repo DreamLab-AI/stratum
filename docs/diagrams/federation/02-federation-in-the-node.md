@@ -73,6 +73,10 @@ sequenceDiagram
     G-->>P: sender and rumor
     P->>S: commit_federation_inbox, trust checks, dedupe (stratum-store/src/federation.rs:811-886)
     P->>P: dispatch by kind, memory request or answer (stratum-controller/src/federation.rs:861-866)
+    Note over P,S: where both nodes allow kind 24512
+    P->>R: delivery receipt naming the rumor id (stratum-controller/src/federation.rs, queue_due_receipts)
+    R->>W: the sender's subscription delivers the receipt
+    W->>S: committed, for the peer it was sent to only, audit committed (stratum-store/src/receipt.rs, accept_federation_receipt)
 ```
 
 **What it shows.** The whole path of one administrator message, from the loopback route to the peer's inbox. The route checks the content size, that federation egress is on, and that the peer is trusted for outbound delivery of this kind, then asks the signer to wrap without holding the core lock (`crates/stratum-controller/src/api/federation.rs:313-345`). The store repeats the peer check inside the queueing transaction, so a withdrawal between the route's check and the write is caught (`crates/stratum-store/src/federation.rs:585-591`). The worker polls every two seconds or when woken, reads rows that are `queued`, due, and belong to a peer that is still trusted for outbound (`crates/stratum-controller/src/federation.rs:54`, `crates/stratum-store/src/federation.rs:696-701`).
@@ -81,7 +85,7 @@ sequenceDiagram
 
 **Invariant:** an outbound message is bound to its rumor identifier; queueing a second message with the same rumor identifier is refused as `DuplicateOutbox` (`crates/stratum-store/src/federation.rs:592-601`).
 
-**Drift:** D07 says to distinguish transport acceptance from durable delivery by observing the receiver's inbox commit (`docs/design/ADR.md:31`). The sender's outbox moves to `published` on the relay's `OK`, records `relay_ok = 1`, and the audit action is named `federation.message_delivered` (`crates/stratum-store/src/federation.rs:726-729`, `crates/stratum-store/src/audit.rs:162`); none of the cited files has the sender learn that the peer committed the message.
+**Invariant:** `published` means the peer's relay took the message, and `committed` that the peer's node said, under its own key, that it holds it. Only a receipt from the node the message was sent to makes that change, and only once (since 2 January 2027; `crates/stratum-store/src/receipt.rs`, `accept_federation_receipt`). A peer without receipts leaves the message `published`, which is then its final state. The contract is [delivery receipts](../../expectations/federation-receipts.md).
 
 **Debt:** a failing publish never ends by itself: it only updates `last_error` and `next_retry_at` on a row that stays `queued`, so a message to a trusted peer that never accepts it is retried every 30 seconds indefinitely, and a queued message is never pruned. The one writer of the state `failed` is the cancellation at a peer's withdrawal (since 2 January 2027; `crates/stratum-store/src/federation.rs`, `cancel_queued`).
 

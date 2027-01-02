@@ -27,7 +27,7 @@ use stratum_node_core::{
     federation_content_fits, AddPeerRequest, DidNostr, FederationMessageList, FederationPeerView,
     InboxMessageView, OutboxMessageView, PeerList, PeerState, ReleaseHoldRequest,
     ReleaseHoldResponse, SendFederationMessageRequest, UnixTime, WithdrawPeerRequest,
-    DEFAULT_FEDERATION_KIND,
+    DEFAULT_FEDERATION_KIND, FEDERATION_RECEIPT_KIND,
 };
 use stratum_signer::wire::FederationWrapRequest;
 use stratum_store::{
@@ -320,6 +320,11 @@ fn handle_send_message(app: &App, ctx: &RequestCtx, now: UnixTime) -> Result<Res
         };
         let req: SendFederationMessageRequest = parse_body(ctx)?;
         check_node(app, &req.node)?;
+        if req.kind == FEDERATION_RECEIPT_KIND {
+            return Err(ApiError::bad_request(
+                "a delivery receipt is sent by the node itself, for a message it committed",
+            ));
+        }
         if !federation_content_fits(&req.content) {
             return Err(ApiError::bad_request(
                 "federation message content exceeds 4096 bytes as escaped in the rumor \

@@ -32,7 +32,7 @@ use crate::error::OpenError;
 /// external egress class; version 10 (Step 4f, slice 4b) adds four columns to
 /// the two egress tables of version 9 for the LAN class and actuation.
 ///
-/// [`Store::open`](crate::Store::open) migrates a version 1 to 9 file to
+/// [`Store::open`](crate::Store::open) migrates a version 1 to 11 file to
 /// this version in one immediate transaction, which also appends one
 /// `store.migrated` audit record; a failure anywhere in it leaves the file
 /// as it was. Each migration step writes its own target version, so the
@@ -47,8 +47,12 @@ use crate::error::OpenError;
 /// the nullable `installation.schedule_floor` (issue #46) and touches no
 /// cursor; a binary that knows version 10 refuses a version 11 file, and the
 /// way back is a restore of a schema 10 backup, which the new binary migrates
-/// on open.
-pub const DB_SCHEMA_VERSION: u32 = 11;
+/// on open. Version 12 (D07) admits the outbox state `committed` and adds
+/// `federation_inbox.receipt`; the same holds of it and a schema 11 backup.
+pub const DB_SCHEMA_VERSION: u32 = 12;
+
+/// The schema version that added the durable scheduler floor (issue #46).
+pub(crate) const STEP11_SCHEMA_VERSION: u32 = 11;
 
 /// The schema version Step 4f, slice 4b wrote: LAN egress and actuation.
 pub(crate) const STEP10_SCHEMA_VERSION: u32 = 10;
@@ -586,6 +590,43 @@ UPDATE installation
  WHERE schedule_cron IS NOT NULL AND activated_at IS NOT NULL;
 ";
 
+/// Delivery receipts (D07). SQLite cannot widen a `CHECK`, so the outbox is
+/// rebuilt with the same columns and rows, in the same order, to admit
+/// `committed`; no table refers to it. `federation_inbox.receipt` says
+/// whether a receipt is `due` for the row, was `sent` (is in the outbox), or
+/// neither (`none`, which every row from before this version gets).
+const MIGRATION_V12: &str = "
+CREATE TABLE federation_outbox_v12 (
+    rumor_id      TEXT PRIMARY KEY CHECK (length(rumor_id) = 64),
+    peer          TEXT NOT NULL REFERENCES federation_peer (peer),
+    kind          INTEGER NOT NULL,
+    wrap_json     TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('queued', 'published', 'committed', 'failed')),
+    attempts      INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    relay_ok      INTEGER NOT NULL DEFAULT 0 CHECK (relay_ok IN (0, 1)),
+    last_error    TEXT,
+    next_retry_at INTEGER NOT NULL,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO federation_outbox_v12
+       (rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, last_error,
+        next_retry_at, created_at, updated_at)
+SELECT rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, last_error,
+       next_retry_at, created_at, updated_at
+  FROM federation_outbox ORDER BY rowid;
+
+DROP TABLE federation_outbox;
+ALTER TABLE federation_outbox_v12 RENAME TO federation_outbox;
+CREATE INDEX federation_outbox_due ON federation_outbox (state, next_retry_at);
+
+ALTER TABLE federation_inbox ADD COLUMN receipt TEXT NOT NULL DEFAULT 'none'
+    CHECK (receipt IN ('none', 'due', 'sent'));
+CREATE INDEX federation_inbox_receipt_due ON federation_inbox (received_at)
+    WHERE receipt = 'due';
+";
+
 /// Step 4f, slice 2: what the controller knows of each installation's
 /// secrets. The signer holds the values; this table holds the names, the
 /// state and the identifier of the request that set each, and never a
@@ -711,6 +752,8 @@ pub(crate) enum Probe {
     Step9,
     /// A Stratum store at version 10 (Step 4f, slice 4b), likewise.
     Step10,
+    /// A Stratum store at version 11 (issue #46), likewise.
+    Step11,
     /// A Stratum store at the supported version.
     Current,
 }
@@ -730,6 +773,7 @@ impl Probe {
             Self::Step8 => Some(STEP8_SCHEMA_VERSION),
             Self::Step9 => Some(STEP9_SCHEMA_VERSION),
             Self::Step10 => Some(STEP10_SCHEMA_VERSION),
+            Self::Step11 => Some(STEP11_SCHEMA_VERSION),
             Self::Current => Some(DB_SCHEMA_VERSION),
         }
     }
@@ -966,6 +1010,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
         }
         Probe::Step1 => {
             migrate_v1_to_v2(&tx)?;
@@ -978,6 +1023,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, BASE_SCHEMA_VERSION, migration)?;
         }
         Probe::Step2 => {
@@ -990,6 +1036,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP2_SCHEMA_VERSION, migration)?;
         }
         Probe::Step3 => {
@@ -1001,6 +1048,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP3_SCHEMA_VERSION, migration)?;
         }
         Probe::Step4 => {
@@ -1011,6 +1059,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP4_SCHEMA_VERSION, migration)?;
         }
         Probe::Step5 => {
@@ -1020,6 +1069,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP5_SCHEMA_VERSION, migration)?;
         }
         Probe::Step6 => {
@@ -1028,6 +1078,7 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP6_SCHEMA_VERSION, migration)?;
         }
         Probe::Step7 => {
@@ -1035,22 +1086,30 @@ fn initialise(mut conn: Connection, migration: Migration) -> Result<Connection, 
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP7_SCHEMA_VERSION, migration)?;
         }
         Probe::Step8 => {
             migrate_v8_to_v9(&tx)?;
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP8_SCHEMA_VERSION, migration)?;
         }
         Probe::Step9 => {
             migrate_v9_to_v10(&tx)?;
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP9_SCHEMA_VERSION, migration)?;
         }
         Probe::Step10 => {
             migrate_v10_to_v11(&tx)?;
+            migrate_v11_to_v12(&tx)?;
             record_migration(&tx, STEP10_SCHEMA_VERSION, migration)?;
+        }
+        Probe::Step11 => {
+            migrate_v11_to_v12(&tx)?;
+            record_migration(&tx, STEP11_SCHEMA_VERSION, migration)?;
         }
         Probe::Current => {}
     }
@@ -1202,6 +1261,14 @@ fn migrate_v10_to_v11(conn: &Connection) -> Result<(), OpenError> {
     set_schema_version(conn, 10, 11)
 }
 
+/// Runs the version 12 migration inside the caller's transaction and
+/// writes version 12.
+fn migrate_v11_to_v12(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(MIGRATION_V12)
+        .map_err(DatabaseError::from)?;
+    set_schema_version(conn, 11, 12)
+}
+
 /// The time stamped on the migration record: the store has no clock, so it
 /// is the latest time already in the audit chain, which keeps the chain's
 /// times non-decreasing.
@@ -1249,6 +1316,8 @@ fn probe(conn: &Connection) -> Result<Probe, OpenError> {
     };
     let probe = if version == i64::from(DB_SCHEMA_VERSION) {
         Probe::Current
+    } else if version == i64::from(STEP11_SCHEMA_VERSION) {
+        Probe::Step11
     } else if version == i64::from(STEP10_SCHEMA_VERSION) {
         Probe::Step10
     } else if version == i64::from(STEP9_SCHEMA_VERSION) {

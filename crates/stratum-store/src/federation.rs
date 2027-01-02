@@ -3,8 +3,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use stratum_node_core::{
-    is_memory_kind, is_valid_relay_url, DidNostr, FederationDirection, OutboxState, PeerState,
-    Sha256Digest, UnixTime, MEMORY_ANSWER_KIND,
+    is_memory_kind, is_receipted_kind, is_valid_relay_url, DidNostr, FederationDirection,
+    OutboxState, PeerState, Sha256Digest, UnixTime, FEDERATION_RECEIPT_KIND, MEMORY_ANSWER_KIND,
 };
 
 use crate::audit::{self, action, Actor, AppendAuditError, AuditDetail, Checkpoint};
@@ -64,7 +64,7 @@ pub struct OutboxEntry {
     pub kind: u16,
     /// Serialised NIP-59 kind `1059` gift wrap event JSON.
     pub wrap_json: String,
-    /// Delivery state (`queued`, `published` or `failed`).
+    /// Delivery state (`queued`, `published`, `committed` or `failed`).
     pub state: OutboxState,
     /// Number of publish attempts made.
     pub attempts: u64,
@@ -164,6 +164,18 @@ pub enum InboxCommit {
     },
 }
 
+/// Why a message of `kind` is refused from `peer` as the peer's row stands,
+/// or `None` when it is allowed.
+pub(crate) fn inbound_refusal(peer: Option<&FederationPeer>, kind: u16) -> Option<&'static str> {
+    match peer {
+        None => Some("unknown_peer"),
+        Some(p) if p.state != PeerState::Trusted => Some("peer_withdrawn"),
+        Some(p) if !p.directions.allows_inbound() => Some("direction_not_allowed"),
+        Some(p) if !p.allowed_kinds.contains(&kind) => Some("kind_not_allowed"),
+        Some(_) => None,
+    }
+}
+
 fn admin_refusal(refusal: AdminRefusal) -> FederationError {
     match refusal {
         AdminRefusal::NotBound => FederationError::NotBound,
@@ -197,6 +209,7 @@ fn outbox_state_from_sql(raw: &str) -> Result<OutboxState, DatabaseError> {
     match raw {
         "queued" => Ok(OutboxState::Queued),
         "published" => Ok(OutboxState::Published),
+        "committed" => Ok(OutboxState::Committed),
         "failed" => Ok(OutboxState::Failed),
         _ => Err(DatabaseError::corrupt("federation outbox state")),
     }
@@ -296,7 +309,10 @@ pub(crate) fn fetch_peer(
     }
 }
 
-fn fetch_outbox(tx: &Connection, rumor_id: &str) -> Result<Option<OutboxEntry>, DatabaseError> {
+pub(crate) fn fetch_outbox(
+    tx: &Connection,
+    rumor_id: &str,
+) -> Result<Option<OutboxEntry>, DatabaseError> {
     let mut stmt = tx.prepare(
         "SELECT rumor_id, peer, kind, wrap_json, state, attempts, relay_ok, \
                 last_error, next_retry_at, created_at, updated_at \
@@ -576,6 +592,7 @@ impl Store {
             params![peer.to_string(), time_to_sql(bound.now())?],
         )?;
         let cancelled = cancel_queued(&tx, peer, bound.now())?;
+        crate::receipt::clear_due(&tx, peer)?;
         let mut detail = mutation_detail(&bound);
         detail.insert("peer".to_owned(), peer.to_string());
         detail.insert("messages_cancelled".to_owned(), cancelled.to_string());
@@ -787,6 +804,8 @@ impl Store {
     }
 
     /// Marks a queued outbound message as published after NIP-20 `OK true`.
+    /// A message the peer's receipt has already made `committed` keeps that
+    /// state, and the relay's answer is recorded all the same.
     ///
     /// # Errors
     ///
@@ -800,9 +819,10 @@ impl Store {
         let now_sql = time_to_sql(now)?;
         let changed = tx.execute(
             "UPDATE federation_outbox \
-             SET state = 'published', attempts = attempts + 1, relay_ok = 1, \
-                 last_error = NULL, updated_at = ?2 \
-             WHERE rumor_id = ?1 AND state = 'queued'",
+             SET state = CASE state WHEN 'queued' THEN 'published' ELSE state END, \
+                 attempts = attempts + 1, relay_ok = 1, last_error = NULL, updated_at = ?2 \
+             WHERE rumor_id = ?1 \
+               AND (state = 'queued' OR (state = 'committed' AND relay_ok = 0))",
             params![rumor_id, now_sql],
         )?;
         if changed == 0 {
@@ -874,6 +894,10 @@ impl Store {
     /// the caller counts it and records the tally with
     /// [`record_federation_rejections`](Self::record_federation_rejections).
     ///
+    /// A message of a receipted kind from a peer that may be sent delivery
+    /// receipts is marked as due one in the same transaction
+    /// ([`due_federation_receipts`](Self::due_federation_receipts)).
+    ///
     /// For the two memory kinds (Step 4e,
     /// [`is_memory_kind`](stratum_node_core::is_memory_kind)) the row is
     /// committed with **empty content**, and the returned entry is the row
@@ -893,14 +917,11 @@ impl Store {
     ) -> Result<InboxCommit, DatabaseError> {
         let tx = self.write()?;
         let peer = fetch_peer(&tx, msg.sender)?;
-        let rejection_reason = match peer {
-            None => Some("unknown_peer"),
-            Some(ref p) if p.state != PeerState::Trusted => Some("peer_withdrawn"),
-            Some(ref p) if !p.directions.allows_inbound() => Some("direction_not_allowed"),
-            Some(ref p) if !p.allowed_kinds.contains(&msg.kind) => Some("kind_not_allowed"),
+        let rejection_reason = match inbound_refusal(peer.as_ref(), msg.kind) {
+            Some(reason) => Some(reason),
             // Last, so the membership is looked at for a trusted peer only:
             // to anyone else every recipient, member or not, is one refusal.
-            Some(_) => match msg.recipient_member {
+            None => match msg.recipient_member {
                 None => None,
                 Some(NamedRecipient::Member(did)) if is_active_member(&tx, did)? => None,
                 Some(_) => Some("recipient_not_member"),
@@ -928,11 +949,22 @@ impl Store {
         } else {
             msg.content.as_str()
         };
+        // Decided here, in the transaction that commits the row, so a stop
+        // before the receipt is sent does not lose it.
+        let receipt = if is_receipted_kind(msg.kind)
+            && peer.is_some_and(|p| {
+                p.directions.allows_outbound() && p.allowed_kinds.contains(&FEDERATION_RECEIPT_KIND)
+            }) {
+            "due"
+        } else {
+            "none"
+        };
         let now_sql = time_to_sql(now)?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO federation_inbox \
-             (sender, recipient, rumor_id, kind, content, recipient_member, created_at, received_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (sender, recipient, rumor_id, kind, content, recipient_member, created_at, \
+              received_at, receipt) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 msg.sender.to_string(),
                 msg.recipient.to_string(),
@@ -942,6 +974,7 @@ impl Store {
                 recipient_member.map(|d| d.to_string()),
                 time_to_sql(msg.created_at)?,
                 now_sql,
+                receipt,
             ],
         )?;
         if inserted == 0 {
@@ -1070,8 +1103,8 @@ impl Store {
     }
 
     /// Deletes at most `batch` inbound messages received before `cutoff`
-    /// and at most `batch` outbound messages in a final state (`published`
-    /// or `failed`) last updated before `cutoff`, returning how many of
+    /// and at most `batch` outbound messages in a final state (`published`,
+    /// `committed` or `failed`) last updated before `cutoff`, returning how many of
     /// each went. A queued message is never deleted, whatever its age.
     ///
     /// Call it repeatedly until both counts are below `batch`; each call is
@@ -1103,7 +1136,7 @@ impl Store {
         let outbox = tx.execute(
             "DELETE FROM federation_outbox WHERE rowid IN \
              (SELECT rowid FROM federation_outbox \
-              WHERE state IN ('published', 'failed') AND updated_at < ?1 \
+              WHERE state IN ('published', 'committed', 'failed') AND updated_at < ?1 \
               ORDER BY updated_at LIMIT ?2)",
             params![cutoff, batch],
         )?;

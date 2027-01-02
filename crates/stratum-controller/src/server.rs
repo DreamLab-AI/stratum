@@ -887,6 +887,15 @@ impl ServerHandle {
         }
     }
 
+    /// Queues the delivery receipts that are due now (D07), as each pass of
+    /// the outbox worker does. The worker itself runs only with
+    /// `--federation-ca-file`; this is the same step, for tests without a
+    /// relay.
+    #[doc(hidden)]
+    pub async fn queue_federation_receipts_now(&self) {
+        crate::federation::queue_due_receipts(&self.app).await;
+    }
+
     /// Runs one pass of the federation worker's hourly prune now, at the
     /// node's clock: delivered and received messages past retention. The
     /// worker itself runs only with `--federation-ca-file`; this is the
