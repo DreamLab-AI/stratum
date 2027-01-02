@@ -160,6 +160,8 @@ pub mod action {
     pub const FEDERATION_MESSAGE_QUEUED: &str = "federation.message_queued";
     /// A queued federation message was accepted by its relay (`OK true`).
     pub const FEDERATION_MESSAGE_DELIVERED: &str = "federation.message_delivered";
+    /// A peer's delivery receipt said its node committed a message of ours.
+    pub const FEDERATION_MESSAGE_COMMITTED: &str = "federation.message_committed";
     /// A verified inbound federation message was committed to the inbox.
     pub const FEDERATION_MESSAGE_RECEIVED: &str = "federation.message_received";
     /// An inbound federation message was rejected (untrusted peer, direction or kind).
@@ -274,7 +276,7 @@ pub mod action {
     ];
 
     /// Every reserved name above.
-    pub(crate) const RESERVED: [&str; 84] = [
+    pub(crate) const RESERVED: [&str; 85] = [
         GENESIS,
         BACKUP_DELETED,
         NODE_DID_RECORDED,
@@ -340,6 +342,7 @@ pub mod action {
         FEDERATION_PEER_WITHDRAWN,
         FEDERATION_MESSAGE_QUEUED,
         FEDERATION_MESSAGE_DELIVERED,
+        FEDERATION_MESSAGE_COMMITTED,
         FEDERATION_MESSAGE_RECEIVED,
         FEDERATION_MESSAGE_REJECTED,
         MEMORY_GRANT_CREATED,

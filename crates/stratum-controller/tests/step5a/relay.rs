@@ -27,12 +27,12 @@ use crate::peer::{block_on, deliver, PeerSigner};
 
 /// One poll interval of the federation workers, and the margin the tests
 /// wait beyond it.
-const POLL: Duration = Duration::from_secs(2);
+pub(crate) const POLL: Duration = Duration::from_secs(2);
 
 /// A throwaway CA and a server certificate for `127.0.0.1`, made with the
 /// `openssl` command as the relay's own tests do. Returns the CA file, the
 /// certificate chain and the key.
-fn make_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+pub(crate) fn make_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let ca_key = dir.join("ca.key");
     let ca_pem = dir.join("ca.pem");
     let srv_key = dir.join("srv.key");
@@ -229,7 +229,7 @@ fn forward(client: TcpStream, upstream: SocketAddr) {
 }
 
 /// Waits up to `limit` for `done`.
-fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + limit;
     while Instant::now() < end {
         if done() {
@@ -338,7 +338,7 @@ fn backup(node: &Node, volume: &Volume) -> PathBuf {
 }
 
 /// Sends `content` from `node` to `peer` through the administrator route.
-fn send(node: &Node, peer: DidNostr, content: &str) {
+pub(crate) fn send(node: &Node, peer: DidNostr, content: &str) {
     let sent = node.admin_post(
         &admin(),
         "/api/v1/federation/messages",
@@ -355,7 +355,7 @@ fn send(node: &Node, peer: DidNostr, content: &str) {
     assert_eq!(sent.status, 202, "send: {}", sent.text());
 }
 
-fn inbox_has(node: &Node, content: &str) -> bool {
+pub(crate) fn inbox_has(node: &Node, content: &str) -> bool {
     node.store()
         .federation_inbox(100)
         .expect("inbox")

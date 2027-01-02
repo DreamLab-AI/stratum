@@ -97,7 +97,7 @@ Each line names a decision and the register entry that holds the evidence. The r
 |---|---|---|
 | D01 | DR-01, DR-02, DR-03 (published crates: `stratum-node-sdk`, `stratum-hub`, `stratum-animation`) | [ES-01.3](estate/01-repository-composition.md) |
 | D06 | DR-08 (sessions and `authority_rev`) | [ND-04.7](node/04-durable-state.md) |
-| D07 | DR-25, DR-26, DR-27 (peer policy location, delivery, local recipient) | [FD-02](federation/02-federation-in-the-node.md) |
+| D07 | DR-25, DR-26 (peer policy location, local recipient) | [FD-02](federation/02-federation-in-the-node.md) |
 | D07, D14 | T-03, T-11 (hybrid TLS on the relay link) | [ES-07.4](estate/07-keys-and-cryptography-inventory.md), [FD-01.2](federation/01-relay-transport-and-tls.md) |
 | D09 | T-06, T-07, T-10, DR-18, DR-19, DR-22 | [WS-01](workspace/01-workspace-anatomy-and-profile.md), [WS-03](workspace/03-the-session-plane.md), [WS-04](workspace/04-the-skill-store.md), [WS-07](workspace/07-the-model-gateway.md) |
 | D14 | DR-05, T-04 (SHA-1 and the symmetric cipher) | [ES-07.6](estate/07-keys-and-cryptography-inventory.md) |

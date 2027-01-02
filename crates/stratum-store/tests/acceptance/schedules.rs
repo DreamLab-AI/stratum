@@ -3404,8 +3404,8 @@ fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing()
     assert_eq!(schema_version_of(&path), 10, "read-only did not migrate");
 
     let mut store = Store::open(&path).expect("migrates");
-    assert_eq!(store.schema_version(), 11);
-    assert_eq!(schema_version_of(&path), 11);
+    assert_eq!(store.schema_version(), 12);
+    assert_eq!(schema_version_of(&path), 12);
     assert_eq!(
         installation_rows_without_floor(&path),
         before,
@@ -3418,8 +3418,8 @@ fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing()
     let migrated = migrated_records(&store);
     assert_eq!(
         migrated.last(),
-        Some(&("10".to_owned(), "11".to_owned())),
-        "one record, from 10 to 11"
+        Some(&("10".to_owned(), "12".to_owned())),
+        "one record, from 10 to the current version"
     );
     assert_eq!(
         store.audit_entries(0, 10_000).expect("entries").len(),
@@ -3447,10 +3447,10 @@ fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing()
     );
     assert_eq!(again.jobs_of(&hex_id(INST)).expect("jobs").len(), 1);
     assert_eq!(migrated_records(&again).len(), migrated.len());
-    assert_eq!(schema_version_of(&path), 11);
+    assert_eq!(schema_version_of(&path), 12);
 }
 
-/// Issue #46: the schema 10 step runs only from version 10. A version 11
+/// Issue #46: the schema 10 step runs only from version 10. A current
 /// file reopens without a second `ALTER` (which would fail on the
 /// duplicate column) and without a record; a version 9 file takes the
 /// earlier step first and is recorded as from 9; a newer file is refused
@@ -3459,30 +3459,30 @@ fn issue_46_a_schema_10_store_with_an_armed_calendar_migrates_and_keeps_firing()
 fn issue_46_the_schema_11_step_runs_only_from_version_10() {
     let world = world_with(MissedPolicy::RunLatest);
     let path = world.store.path().to_path_buf();
-    let records_at_11 = migrated_records(&Store::open(&path).expect("open at 11")).len();
-    let reopened = Store::open(&path).expect("a version 11 file reopens");
-    assert_eq!(migrated_records(&reopened).len(), records_at_11);
+    let records_now = migrated_records(&Store::open(&path).expect("open")).len();
+    let reopened = Store::open(&path).expect("a current file reopens");
+    assert_eq!(migrated_records(&reopened).len(), records_now);
     drop(reopened);
 
     back_to_schema_9(&raw(&path));
     let from_9 = Store::open(&path).expect("migrates from 9");
-    assert_eq!(from_9.schema_version(), 11);
+    assert_eq!(from_9.schema_version(), 12);
     assert_eq!(
         migrated_records(&from_9).last(),
-        Some(&("9".to_owned(), "11".to_owned())),
+        Some(&("9".to_owned(), "12".to_owned())),
         "recorded from 9, not from 10"
     );
     drop(from_9);
 
     raw(&path)
         .execute(
-            "UPDATE meta SET value = 12 WHERE key = 'schema_version'",
+            "UPDATE meta SET value = 13 WHERE key = 'schema_version'",
             [],
         )
         .expect("newer");
     let rows = installation_rows_without_floor(&path);
     assert!(Store::open(&path).is_err(), "a newer file is refused");
-    assert_eq!(schema_version_of(&path), 12, "and not changed");
+    assert_eq!(schema_version_of(&path), 13, "and not changed");
     assert_eq!(installation_rows_without_floor(&path), rows);
 }
 

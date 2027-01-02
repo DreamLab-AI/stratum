@@ -12,6 +12,43 @@ use crate::{DidNostr, OperationId, UnixTime};
 /// messages (NIP-17 / NIP-59 direct message rumor).
 pub const DEFAULT_FEDERATION_KIND: u16 = 14;
 
+/// Rumor kind of a delivery receipt: the receiving node's statement, under
+/// its own key, that it committed the message its one `e` tag names (D07).
+///
+/// **Provisional**, as the two memory kinds are: it is in the ephemeral
+/// range and only ever travels inside a NIP-59 gift wrap. An administrator
+/// allows it per peer by listing it in the peer's allowed kinds; the default
+/// list does not hold it.
+pub const FEDERATION_RECEIPT_KIND: u16 = 24512;
+
+/// The whole content of a delivery receipt: a fixed word, as the signer
+/// wraps no empty content. What the receipt says is its kind, its `e` tag and
+/// the key that sealed it; a receiver does not read this.
+pub const FEDERATION_RECEIPT_CONTENT: &str = "committed";
+
+/// Whether the node that commits a message of `kind` answers it with a
+/// delivery receipt, when both nodes allow [`FEDERATION_RECEIPT_KIND`].
+///
+/// Every kind but the receipt itself and the two memory kinds
+/// ([`is_memory_kind`](crate::is_memory_kind)), whose exchange has its own
+/// answer.
+///
+/// # Examples
+///
+/// ```
+/// use stratum_node_core::{
+///     is_receipted_kind, DEFAULT_FEDERATION_KIND, FEDERATION_RECEIPT_KIND,
+///     MEMORY_REQUEST_KIND,
+/// };
+///
+/// assert!(is_receipted_kind(DEFAULT_FEDERATION_KIND));
+/// assert!(!is_receipted_kind(FEDERATION_RECEIPT_KIND));
+/// assert!(!is_receipted_kind(MEMORY_REQUEST_KIND));
+/// ```
+pub const fn is_receipted_kind(kind: u16) -> bool {
+    kind != FEDERATION_RECEIPT_KIND && !crate::memory::is_memory_kind(kind)
+}
+
 /// NIP-59 seal event kind (signed by the true sender node key).
 pub const NIP59_SEAL_KIND: u16 = 13;
 
@@ -158,8 +195,12 @@ impl fmt::Display for PeerState {
 pub enum OutboxState {
     /// Persisted and awaiting delivery or retry.
     Queued,
-    /// Accepted by the peer's relay (NIP-20 `OK true`).
+    /// Accepted by the peer's relay (NIP-20 `OK true`). Final for a peer
+    /// that sends no delivery receipt.
     Published,
+    /// Committed by the peer's node, which said so in a delivery receipt
+    /// ([`FEDERATION_RECEIPT_KIND`]).
+    Committed,
     /// Permanently failed or peer withdrawn before delivery.
     Failed,
 }
@@ -170,6 +211,7 @@ impl OutboxState {
         match self {
             Self::Queued => "queued",
             Self::Published => "published",
+            Self::Committed => "committed",
             Self::Failed => "failed",
         }
     }
@@ -409,7 +451,23 @@ pub struct FederationMessageList {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_relay_url, FederationRumor};
+    use super::{is_valid_relay_url, FederationRumor, OutboxState};
+
+    #[test]
+    fn every_outbox_state_is_spelt_the_same_on_the_wire_and_in_storage() {
+        for (state, text) in [
+            (OutboxState::Queued, "queued"),
+            (OutboxState::Published, "published"),
+            (OutboxState::Committed, "committed"),
+            (OutboxState::Failed, "failed"),
+        ] {
+            assert_eq!(state.as_str(), text);
+            assert_eq!(
+                serde_json::to_string(&state).expect("json"),
+                format!("\"{text}\"")
+            );
+        }
+    }
 
     #[test]
     fn relay_url_requires_wss() {

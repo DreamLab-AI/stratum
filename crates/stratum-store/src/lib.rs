@@ -32,7 +32,7 @@
 //! | `member` | Since schema 2, rebuilt in schema 3. One row per member DID: state (`reserved`, `provisioned`, `active`, `cancelled`, `suspended`, `removed`), the invitation consumed, the provisioning operation ID, the promised pod URL, the transition times and the last provisioning failure; since schema 3 the generation, the suspension number and remembered state, the earliest purge time, the removal's archive or waiver, the current archive claim, the purge progress, the `over_quota` flag and the last measurement. |
 //! | `application`, `installation`, `grant_record`, `app_key`, `job`, `lease` | Since schema 4 (Step 3b). The catalogue, installations with their grant record and application keys, jobs and their leases. See [Step 3b-2](#step-3b-2-applications-installations-jobs-and-leases). |
 //! | `workspace_slot` | Since schema 4; used since Step 3b-3. One row per workspace slot the runner has reported: its state, the owner and generation it is reserved for or assigned to, its sizes, the start of an unfinished wipe and why it is quarantined. See [Step 3b-3](#step-3b-3-workspace-slots). |
-//! | `federation_peer`, `federation_outbox`, `federation_inbox` | Since schema 5 (Step 4a). Trusted peer nodes, the durable outbox of wrapped messages and the inbox, deduplicated by sender, recipient and rumor ID. |
+//! | `federation_peer`, `federation_outbox`, `federation_inbox` | Since schema 5 (Step 4a). Trusted peer nodes, the durable outbox of wrapped messages and the inbox, deduplicated by sender, recipient and rumor ID. Since schema 12 (D07) an outbox message can be `committed` and an inbox row says whether a delivery receipt is due for it. |
 //! | `memory_grant` | Since schema 6 (Step 4e). A member's grant of read access to named memory namespaces for one principal on one trusted peer, with the signed request that made it; at most one `active` row per grantor, peer and grantee. See [Step 4e](#step-4e-memory-grants). |
 //! | `memory_request_seen`, `memory_remote_request` | Since schema 6. The event IDs of federated memory requests already executed, and the requests this node's members have sent with their answers. Both are pruned. |
 //! | `installation` (schedule columns), `job.scheduled_for` | Since schema 7 (Step 4f, slice 1). A calendar schedule's five fields, its missed-run policy, pause flag, cursor and revision, and the window its changes are counted in; and the occurrence a scheduled job was made for. See [`Store::consider_calendar`]. Schema 7 also indexes the current leases, a job's leases, an installation's leases, and the jobs that are `pending` or in progress, which the scheduler reads every second. |
@@ -52,12 +52,15 @@
 //! (what a member consented to, as the node computed it), `egress_usage`
 //! and `egress_day`, and changes no existing table; version 10 adds the LAN
 //! and actuation columns of the two egress tables; version 11
-//! ([`DB_SCHEMA_VERSION`]) adds `installation.schedule_floor`, the durable
+//! adds `installation.schedule_floor`, the durable
 //! floor under a calendar schedule's cursor (issue #46), and
 //! `installation.schedule_hold_noted`, the end of the hold that was last
 //! recorded, so a hold episode writes one audit record and not one per pass,
 //! across a restart too. A binary that
-//! knows version 10 refuses a version 11 file. [`Store::open`]
+//! knows version 10 refuses a version 11 file. Version 12
+//! ([`DB_SCHEMA_VERSION`]) rebuilds `federation_outbox` to admit the state
+//! `committed` and adds `federation_inbox.receipt`, for delivery receipts
+//! (D07). [`Store::open`]
 //! (or [`Store::open_with_grace`]) migrates an older file in one immediate
 //! transaction that also appends one `store.migrated` audit record, leaving
 //! every earlier audit
@@ -298,6 +301,7 @@ mod memory;
 mod mutation;
 #[cfg(test)]
 mod plans;
+mod receipt;
 mod schedule;
 mod schema;
 mod secret;
@@ -362,6 +366,7 @@ pub use memory::{
     MemoryRemoteRequest, MemoryRemoteState, NewMemoryGrant,
 };
 pub use mutation::{Mutation, OperationConflictError, Outcome, StoredResponse};
+pub use receipt::{DueReceipt, ReceiptCommit};
 pub use schedule::{CalendarPass, IntervalPass, MissedReason, MissedRun, CLOCK_STEP_SLACK_SECS};
 pub use schema::{APPLICATION_ID, BUSY_TIMEOUT, DB_SCHEMA_VERSION};
 pub use secret::{

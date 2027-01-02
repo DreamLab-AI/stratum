@@ -210,6 +210,11 @@ pub(crate) fn apply(node: &Node, changes: &[Value]) {
 
 /// Adds `peer` as trusted both ways for the default federation kind.
 pub(crate) fn trust(node: &Node, peer: DidNostr, relay: &str) {
+    trust_kinds(node, peer, relay, &[DEFAULT_FEDERATION_KIND]);
+}
+
+/// Adds `peer` as trusted both ways for `kinds`.
+pub(crate) fn trust_kinds(node: &Node, peer: DidNostr, relay: &str, kinds: &[u16]) {
     let added = node.admin_post(
         &admin(),
         "/api/v1/federation/peers",
@@ -218,7 +223,7 @@ pub(crate) fn trust(node: &Node, peer: DidNostr, relay: &str) {
             "peer": peer.to_string(),
             "relay_url": relay,
             "directions": "both",
-            "allowed_kinds": [DEFAULT_FEDERATION_KIND],
+            "allowed_kinds": kinds,
             "operation_id": op("peer"),
         })
         .to_string()

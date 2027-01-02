@@ -549,7 +549,9 @@ enum FederationPeerCommand {
         /// Allowed message directions (`both`, `inbound` or `outbound`).
         #[arg(long, default_value = "both", value_parser = parse_direction)]
         directions: FederationDirection,
-        /// Allowed inner rumor kinds (repeatable).
+        /// Allowed inner rumor kinds (repeatable; replaces the default list).
+        /// Add 24512 on both nodes for delivery receipts: a message the
+        /// peer's node has committed then shows `state=committed`.
         #[arg(long = "kind", default_values_t = [DEFAULT_FEDERATION_KIND])]
         kinds: Vec<u16>,
         /// Operation ID to reuse when retrying; random when omitted.

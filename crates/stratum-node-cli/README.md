@@ -112,11 +112,11 @@ listens only on IPv6 must be addressed as `[::1]`.
 | `stratum application list` | Lists every application: state, name and version, image ID, approval time and installation count (signed). |
 | `stratum application withdraw\|approve\|disable <id> [--operation-id id] [--yes]` | `withdraw` stops new installations (existing ones keep running); `approve` makes a withdrawn application installable again; `disable` is the final emergency stop: every installation's key is disabled and its jobs stopped (signed). Asks first. |
 | `stratum installations` | Lists every installation on the node: owner, application, state, key-disable reasons, job counts and grant state; never a job's result body (signed). |
-| `stratum federation peer add <did> --relay <wss url> [--directions both\|inbound\|outbound] [--kind n …] [--operation-id id] [--yes]` | Introduces or updates a trusted peer node: its relay, the directions allowed and the inner message kinds (repeat `--kind`; it replaces the default, 14) (signed). |
+| `stratum federation peer add <did> --relay <wss url> [--directions both\|inbound\|outbound] [--kind n …] [--operation-id id] [--yes]` | Introduces or updates a trusted peer node: its relay, the directions allowed and the inner message kinds (repeat `--kind`; it replaces the default, 14). Add 24512 on both nodes for delivery receipts (signed). |
 | `stratum federation peer list` | Lists the trusted peers (signed). |
 | `stratum federation peer withdraw <did> [--operation-id id] [--yes]` | Withdraws trust from a peer, with an audit record; the node then refuses its messages and sends it none (signed). |
 | `stratum federation send <did> -m <text> [--kind n] [--recipient-member <did>] [--operation-id id] [--yes]` | Sends a gift-wrapped message to a trusted peer node: at most 4,096 bytes as escaped in the message (signed). |
-| `stratum federation messages` | Lists outbound and inbound federation messages (signed). |
+| `stratum federation messages` | Lists outbound and inbound federation messages (signed). An outbound one is `queued`, `published` (the peer's relay took it), `committed` (the peer's node said it holds it) or `failed`. |
 
 Every administrator command that changes a member prints its operation ID
 before sending. The node binds an operation ID to its action, the member,

@@ -27,7 +27,7 @@ A receipt is a rumor of kind **24512** (`FEDERATION_RECEIPT_KIND` in `stratum-no
 |---|---|
 | `kind` | `24512` |
 | `tags` | `["p", <the sender's node key, hex>]` and exactly one `["e", <the message's rumor ID, 64 lower-case hex>]` |
-| `content` | Empty. A receiver does not read it. |
+| `content` | The fixed word `committed` (the signer wraps no empty content). A receiver does not read it. |
 | `created_at` | When the receipt was made |
 
 It carries nothing else: no content of the message, no member, no reason. The number is provisional, as 24510 and 24511 are: it is in the ephemeral range and never seen unwrapped on a relay.
@@ -50,7 +50,7 @@ It carries nothing else: no content of the message, no member, no reason. The nu
 |---|---|---|
 | With receipts | Before receipts | The message is committed there and stays `published` here. |
 | Before receipts | With receipts, kind not listed for that peer | No receipt is sent. |
-| Before receipts | With receipts, kind listed for that peer | A receipt is sent. The older node refuses a kind it does not list, counted in its `federation.message_rejected` record; if its administrator listed 24512, it stores an inbox row with empty content. Either way its message stays `published`. |
+| Before receipts | With receipts, kind listed for that peer | A receipt is sent. The older node refuses a kind it does not list, counted in its `federation.message_rejected` record; if its administrator listed 24512, it stores an inbox row whose content is the word `committed`. Either way its message stays `published`. |
 
 A `stratum` client or telemetry daemon from before receipts does not know the state `committed` and cannot read a message list that contains one. Upgrade them before adding the kind to a peer.
 
@@ -75,6 +75,6 @@ Forward only, in the transaction that opens the file. `federation_outbox` is reb
 | DR11 | A receipt from a withdrawn peer, or one not allowed inbound or not allowed the kind, is refused and counted like any refused message. | store |
 | DR12 | A duplicate of a message, a refused message, a memory kind and a receipt give no receipt. | store, node |
 | DR13 | A receipt due when the node stops is sent after it starts; one due while egress is off or the node is held waits. | store, node |
-| DR14 | A receipt's rumor holds the two tags and an empty content, and nothing of the message. | node |
+| DR14 | A receipt's rumor holds the two tags and the fixed word, and nothing of the message. | node |
 | DR15 | The administrator's send route refuses kind 24512. | node |
 | DR16 | The prune removes a `committed` message after the retention, as it does a `published` one. | store |
