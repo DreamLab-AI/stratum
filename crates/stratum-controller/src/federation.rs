@@ -1139,7 +1139,7 @@ mod receipt_tests {
             Some(id.as_str())
         );
         for bad in [
-            vec![p.clone()],
+            vec![p],
             vec![tag(&["e", &id]), tag(&["e", &id])],
             vec![tag(&["e"])],
             vec![tag(&["e", &id, "wss://relay.example"])],
