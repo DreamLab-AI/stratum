@@ -17,6 +17,8 @@ The review and what it decided are [below](#review-of-28-december-2026).
 Decision, implementation and activation are as above: proposed, a library for
 simulation only, inactive.
 
+**Owner decision, 2 January 2027:** accepted as the responder for forum ADR-2035, in simulation first. Implementation and activation are unchanged: a library for simulation only, inactive.
+
 ## Problem
 
 Forum ADR-2035 lets a card in an agent column dispatch work to a registered

@@ -4,6 +4,8 @@
 
 Proposed 20 December 2026. Extends [D15](ADR.md) and answers the first item it leaves open, harness plugins. Builds on the D09 opt-in, fail-open decision service and the [D20](extensions.md) extension boundary. Nothing here is built.
 
+**Owner decision, 2 January 2027:** accepted. Nothing here is built yet.
+
 ## Context
 
 An earlier container design installed harness plugins and command hooks on every boot. Two of them changed how a long session behaved:

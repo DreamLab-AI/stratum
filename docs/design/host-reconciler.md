@@ -6,6 +6,8 @@
 
 **Draft for the operator, 17 December 2026, revised the same day after a review against the code. Not agreed, not built.** Extends D08 (operations) and D15 (workspace profile); constrained by D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only. A pods-only node has nothing here to apply.
 
+**Owner decision, 2 January 2027:** accepted, with [D26](member-retirement.md)'s retention period set. Not built. The open questions below are for whoever builds it.
+
 ### The problem
 
 On a pods-only node, adding a member is an invitation and a join. On a full node the controller admits the member, and the operator then does the rest by hand on the host, in services the controller has no mount of and no authority over:

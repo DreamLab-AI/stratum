@@ -43,6 +43,8 @@ Use a dedicated app DID in `stratum-signer`. The `stratum-node-sdk` handles the 
 
 **Operator direction agreed, layout proposed 16 December 2026.** Extends D01 and D05. R01 and R19. The layout below is for authors. The node consumes a release by digest and has no dependency on a particular source tree.
 
+**Status, 2 January 2027.** Decision: accepted. Implementation: partial. This repository's builds are pinned and locked; the common entry point `scripts/sidecars/` is not built, and no run of [EX07](../expectations/extensions.md) is recorded. A repository that builds its own extensions records their state itself.
+
 | Proposed path in a publishing repository | Responsibility |
 |---|---|
 | `scripts/sidecars/` | Common build, test and release entry points. Resolve paths from the checkout, select one package explicitly and report its digest. |

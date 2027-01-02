@@ -6,6 +6,8 @@
 
 **Draft for the operator, 18 December 2026, revised the same day after a review against the code. Not agreed, not built.** Extends D08 (operations) and D25 (host services for a member); constrained by D10 (a key is the principal), D12 (operator trust), D16 (one memory writer) and D17 (the host's own root-written lists). Applies to the full profile only.
 
+**Owner decision, 2 January 2027:** accepted. The final memory dump is kept for 90 days from the day it is taken, then deleted. Not built: no command takes the dump or deletes it yet.
+
 ### The problem
 
 Removal and purge are controller actions. Neither reaches the host.
@@ -33,7 +35,7 @@ What the host keeps for one member is keyed by the public key alone. No per-memb
 
 Two consequences follow.
 
-1. **A purge does not finish the deletion.** The member's memory database, the largest store of their own words outside the pod, survives a purge and is dumped by every later memory backup. The host script and its README say a member's directories "go with their purge". No purge removes them.
+1. **A purge does not finish the deletion.** The member's memory database, the largest store of their own words outside the pod, survives a purge and is dumped by every later memory backup. No purge removes the member's directories either. (When this was written the host script and its README said they "go with their purge"; both were corrected on 21 December 2026, and the script's closing message on 2 January 2027.)
 2. **A returning key meets its old state.** A readmitted member holds the same key, so the same database, password file, directories, model routes, budgets, consent and project mounts. Their memory server was never stopped, so it serves the old database to the new membership without any host command being run.
 
 ### Decision
@@ -43,7 +45,7 @@ Two consequences follow.
 3. **Refusals.** The command refuses:
    - while the node reports a restore hold, as `member-apply` does. A restored node reports its membership as the backup held it, so a member readmitted since then would look purged, and retirement would drop their current database;
    - when another key the node lists shares the database name's first 16 hex characters. Provisioning would have given that key the same database.
-4. **A final dump by default.** The command takes one last encrypted dump of the member's database with the existing backup script before dropping it. `--no-final-dump` skips it and the output records the skip. Removal of a pod requires an administrator archive unless a waiver is signed, and this is the same rule for memory.
+4. **A final dump by default.** The command takes one last encrypted dump of the member's database with the existing backup script before dropping it. The dump is kept for 90 days and then deleted (owner decision, 2 January 2027). `--no-final-dump` skips it and the output records the skip. Removal of a pod requires an administrator archive unless a waiver is signed, and this is the same rule for memory.
 5. **What it removes, in this order:**
    - the member's memory server: stopped, and its generated definition removed;
    - the database and role, only where the database is named `stratum_t_<first 16 hex of this key>`, is owned by the role of that name, and this host holds the key's password file. It is dropped without force, after the memory server has stopped and no session is connected. It shares a lock with the backup script, so a dump in progress is never broken and never breaks the drop. A refusal is reported and the next run retries. A role that still owns something is reported and left;
@@ -61,7 +63,7 @@ Two consequences follow.
    Both are lines of output. Nothing here stops a readmission, because the controller cannot see the host. This check is the only signal that a retirement was skipped.
 10. **The restore guide changes.** It says today to restore every memory dump that was kept, which brings a retired member's database back. It will say: restore a dump only for a member the restored node reports as provisioned, active or suspended; then purge and retire again each member it reports as removed.
 11. **The backup script tolerates a database that disappears** between its listing and its dump. Today the first failed database ends the run and every later member's dump is skipped.
-12. **The words are corrected.** The host script, its README and D25 stop saying a member's directories go "with their purge". They go with `member-retire`. *Done in part, 21 December 2026:* the script and its README now say that no purge removes them; they will name `member-retire` once it exists.
+12. **The words are corrected.** The host script, its README and D25 stop saying a member's directories go "with their purge". They go with `member-retire`. *Done in part, 21 December 2026:* the script and its README now say that no purge removes them (the script's closing message since 2 January 2027); they will name `member-retire` once it exists.
 
 ### Not in this decision
 
@@ -89,6 +91,6 @@ One more command the operator must run after a purge, one more field in the memb
 
 ### Open questions for the operator
 
-1. Is a final dump by default right, or should retirement take no copy unless asked? A dump keeps the member's memory for as long as you keep the file.
+1. Is a final dump by default right, or should retirement take no copy unless asked? A dump keeps the member's memory for as long as you keep the file. *Answered by the owner decision of 2 January 2027: the dump is kept for 90 days.*
 2. Should a departed member's usage counters stay until they age out, as drafted, so that a returning key continues under the same budgets?
 3. Should the comparison record the generation instead of the time? It is exact and has no false positive, but `member-apply` would then need the member's view as well as their key.

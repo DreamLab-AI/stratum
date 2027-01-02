@@ -14,14 +14,14 @@ In the consuming project, use `stratum/` beside `agentbox/` during the transitio
 
 | Project path | During migration | After retirement |
 |---|---|---|
-| `agentbox/` | Reproduce the old build and capture fixtures | Absent from the active project. Keep a cold copy. |
+| `agentbox/` | Read recipes and settings from the cold copy; no build and no running system | Absent from the active project. Keep a cold copy. |
 | `stratum/scripts/sidecars/` | Build and test one selected extension | Publish independent releases |
 | `stratum/sidecars/<name>/` | Own the new implementation, recipe and tests | Maintain on the extension's release cycle |
 | `scripts/launch.sh` | Switch accepted consumers individually | Select Stratum deployment only |
 
-*Note of 21 December 2026.* Agentbox has been retired as an agent runtime. Step 1 below was written while its build tree was in use: do not start Agentbox or build from it as a running system. Read recipes and settings from the cold copy that [D23](#d23--retire-each-host-as-soon-as-its-essential-work-is-safe) keeps. The steps are otherwise unchanged.
+*Note of 21 December 2026, applied to the steps on 2 January 2027.* Agentbox has been retired as an agent runtime: do not start it or build from it as a running system. Step 1 and the first row above were written while its build tree was in use. They now name the cold copy that [D23](#d23--retire-each-host-as-soon-as-its-essential-work-is-safe) keeps. The other steps are unchanged.
 
-1. **Capture.** Use the working `agentbox/` build tree to identify one service's recipe, inputs, configuration, health checks and outputs. Record both the parent gitlink and the actual checkout revision, plus any local changes. Build a reference image there when needed. Use synthetic inputs or an authorised isolated copy to record behaviour.
+1. **Capture.** Read the cold copy of `agentbox/` to identify one service's recipe, inputs, configuration, health checks and outputs. Record the revision the copy was taken at, both the parent gitlink and the checkout, plus any local changes it holds. Use synthetic inputs or an authorised isolated copy of the data to write the fixtures the new implementation must pass.
 2. **Extract.** Borrow directory-relative path resolution, locked inputs and explicit service selection. Port useful integration logic to Rust. Keep upstream specialist engines and supported language bindings where appropriate. Preserve licence and provenance.
 3. **Build separately.** Use distinct project names, networks, image references and writable volumes. Bring across no entrypoint, supervisor, ambient host mounts or credentials. Compare both implementations on the same fixtures. Verify the candidate again with `agentbox/` absent. Building a package must neither start production services nor grant access.
 4. **Switch the consumer.** For each accepted package, move the parent launcher, build automation and deployment selection to the Stratum path. At runtime select a pinned release through the catalogue or broker. Disable the old selector for that package. When the last reference is gone, remove the active `agentbox/` submodule, checkout and build hooks from the parent. Preserve the archived tree described in D23. No compatibility symlink or automatic fallback.
@@ -101,3 +101,5 @@ Not detected: a bare positional secret, `-p hunter2`, an unlabelled base64 or he
 ## State at 28 December 2026
 
 *Note of 28 December 2026.* Agentbox is retired, on the statement of the estate's owner, and its repository is private at this date. On 28 December 2026 the owner directed that references to it be retired from this repository. This page is kept as the record of decisions D22 and D23 and of the plan as it was written on 16 December 2026; the text above this section is not rewritten. The outcome of the [cutover checks](../expectations/agentbox-retirement.md) AB01 to AB08 is not recorded in this repository, which names those checks only in their contract, in requirement R20, in the roadmap and in the status ledger. Each check is therefore open here until its result is recorded, and R20 stays unticked. The work listed under [Interim](#interim-hub-servers-with-file-credentials-outstanding) is still marked outstanding. Nothing on this page asks a reader to install, start or consult Agentbox.
+
+**Owner decision, 2 January 2027:** D22 and D23 are accepted in principle. D22 closes on a recorded list of the capabilities transferred and dropped, with the results of AB01 to AB04; D23 closes on one line for each host confirming that Agentbox is stopped there. Neither is recorded here yet.
