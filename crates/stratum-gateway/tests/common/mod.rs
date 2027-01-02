@@ -121,6 +121,7 @@ type Handler = Arc<dyn Fn(&Seen) -> Canned + Send + Sync>;
 pub struct Fake {
     pub addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
+    groups: Arc<Mutex<Vec<rustls::NamedGroup>>>,
 }
 
 impl Fake {
@@ -146,6 +147,8 @@ impl Fake {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let handler: Handler = Arc::new(handler);
         let record = Arc::clone(&seen);
+        let groups = Arc::new(Mutex::new(Vec::new()));
+        let negotiated = Arc::clone(&groups);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -153,12 +156,18 @@ impl Fake {
                 };
                 let handler = Arc::clone(&handler);
                 let record = Arc::clone(&record);
+                let negotiated = Arc::clone(&negotiated);
                 let tls = tls.clone();
                 tokio::spawn(async move {
                     match tls {
                         None => serve_one(stream, handler, record).await,
                         Some(acceptor) => {
                             if let Ok(secured) = acceptor.accept(stream).await {
+                                let group = secured.get_ref().1.negotiated_key_exchange_group();
+                                negotiated
+                                    .lock()
+                                    .expect("groups lock")
+                                    .push(group.expect("a key exchange group").name());
                                 serve_one(secured, handler, record).await;
                             }
                         }
@@ -166,7 +175,12 @@ impl Fake {
                 });
             }
         });
-        Self { addr, seen }
+        Self { addr, seen, groups }
+    }
+
+    /// The key exchange group of every TLS handshake completed so far.
+    pub fn groups(&self) -> Vec<rustls::NamedGroup> {
+        self.groups.lock().expect("groups lock").clone()
     }
 
     /// Every request received so far.

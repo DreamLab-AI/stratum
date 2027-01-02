@@ -148,6 +148,8 @@ Stratum is a general node for member-owned pods and independently installed appl
 | Symmetric ciphers and hashes | ChaCha20-Poly1305, SHA-256 | Keep. No AES-128, SHA-1 or MD5 anywhere. |
 | Release integrity | Images pinned by SHA-256 digest | Keep. No stateful hash-based signing: a reused LMS or XMSS state forfeits the key, a larger risk than the one it removes at this scale. |
 
+**Amendment of 2 January 2027 (provider connections).** The original entry is unchanged. `stratum-gateway` now states the preference for `X25519MLKEM768` itself when it opens TLS to a provider, as federation and the client do, and keeps the classical groups after it for a provider without the hybrid one (`crates/stratum-gateway/src/upstream.rs`, `hybrid_first`; [G62](../expectations/step-4c-gateway.md)). The pinned `rustls` 0.23.48 has the same order by default, so this fixes the order in code and tests and changes no handshake with that version. On `main` after `0.1.0-alpha.31`. **Still not built:** a key suite on principals and `app_key` rows, and the capability tokens.
+
 **Residual risk.** If secp256k1 is broken, an attacker who can reach the origin can forge NIP-98 as any tenant. The compensations narrow who can reach it; they do not remove the dependency, and no version of Stratum on Nostr identity can.
 
 **Acceptance (with the public origin, after Step 2).** A test handshake against the canonical origin negotiates the hybrid group; the HP's own address exposes no Stratum listener; every key-carrying stanza in the keystore archive is post-quantum hybrid (`age` also writes one random `grease` stanza that wraps no key, which the check ignores); a token signed with an algorithm outside the allowlist is refused.
