@@ -20,6 +20,9 @@ use crate::store::{mutation_detail, Store};
 /// Maximum length of `last_error` stored on an outbox entry.
 const MAX_OUTBOX_ERROR_LEN: usize = 512;
 
+/// `last_error` of a message cancelled because its peer was withdrawn.
+const WITHDRAWN_BEFORE_DELIVERY: &str = "peer withdrawn before delivery";
+
 /// A federation peer row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FederationPeer {
@@ -364,6 +367,23 @@ pub(crate) fn insert_outbox(
     Ok(fetch_outbox(tx, &msg.rumor_id)?.ok_or(DatabaseError::corrupt("federation row"))?)
 }
 
+/// Cancels every message still queued for `peer` in the caller's
+/// transaction and returns how many there were. Each becomes `failed`, so
+/// the sender reads the reason in the outbox and the prune removes it in
+/// time.
+fn cancel_queued(tx: &Connection, peer: DidNostr, now: UnixTime) -> Result<usize, DatabaseError> {
+    Ok(tx.execute(
+        "UPDATE federation_outbox \
+         SET state = 'failed', last_error = ?2, updated_at = ?3 \
+         WHERE peer = ?1 AND state = 'queued'",
+        params![
+            peer.to_string(),
+            WITHDRAWN_BEFORE_DELIVERY,
+            time_to_sql(now)?
+        ],
+    )?)
+}
+
 fn truncate_error(err: &str) -> String {
     if err.len() <= MAX_OUTBOX_ERROR_LEN {
         return err.to_owned();
@@ -418,6 +438,10 @@ impl Store {
     /// `peer_withdrawn` (Step 4e), so restoring the kinds later restores
     /// none of them.
     ///
+    /// Trusting a withdrawn peer again sends nothing queued before: any
+    /// message still queued for it is cancelled, as
+    /// [`withdraw_federation_peer`](Self::withdraw_federation_peer) does.
+    ///
     /// # Errors
     ///
     /// Returns [`FederationError`] if no administrator is bound, the signer is
@@ -449,6 +473,13 @@ impl Store {
         }
         let kinds_json = encode_kinds(&peer.allowed_kinds)?;
         let now_sql = time_to_sql(bound.now())?;
+        let was_withdrawn =
+            fetch_peer(&tx, peer.peer)?.is_some_and(|known| known.state == PeerState::Withdrawn);
+        let cancelled = if was_withdrawn {
+            cancel_queued(&tx, peer.peer, bound.now())?
+        } else {
+            0
+        };
         tx.execute(
             "INSERT INTO federation_peer (peer, relay_url, directions, allowed_kinds, state, updated_at) \
              VALUES (?1, ?2, ?3, ?4, 'trusted', ?5) \
@@ -472,6 +503,9 @@ impl Store {
         detail.insert("directions".to_owned(), peer.directions.as_str().to_owned());
         detail.insert("allowed_kinds".to_owned(), kinds_json);
         detail.insert("outcome".to_owned(), PeerState::Trusted.as_str().to_owned());
+        if cancelled > 0 {
+            detail.insert("messages_cancelled".to_owned(), cancelled.to_string());
+        }
         audit::append(
             &tx,
             bound.now(),
@@ -504,6 +538,12 @@ impl Store {
     /// transaction, with reason `peer_withdrawn` and one
     /// `memory_grant.revoked` record each (Step 4e).
     ///
+    /// Every message still queued for the peer is cancelled in the same
+    /// transaction (D07): it becomes `failed` with `last_error` "peer
+    /// withdrawn before delivery", and the `federation.peer_withdrawn`
+    /// record carries their number as `messages_cancelled`. Messages for
+    /// other peers, and ones already published, are not touched.
+    ///
     /// # Errors
     ///
     /// Returns [`FederationError`] if no administrator is bound, the signer is
@@ -535,8 +575,10 @@ impl Store {
             "UPDATE federation_peer SET state = 'withdrawn', updated_at = ?2 WHERE peer = ?1",
             params![peer.to_string(), time_to_sql(bound.now())?],
         )?;
+        let cancelled = cancel_queued(&tx, peer, bound.now())?;
         let mut detail = mutation_detail(&bound);
         detail.insert("peer".to_owned(), peer.to_string());
+        detail.insert("messages_cancelled".to_owned(), cancelled.to_string());
         detail.insert(
             "outcome".to_owned(),
             PeerState::Withdrawn.as_str().to_owned(),
@@ -721,6 +763,27 @@ impl Store {
             out.push((entry, relay_url));
         }
         Ok(out)
+    }
+
+    /// Whether the message `rumor_id` is still queued for a peer that is
+    /// trusted and permits outbound delivery. The worker asks before each
+    /// send, because the batch it read may be older than a withdrawal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DatabaseError`] if SQLite fails.
+    pub fn federation_message_is_sendable(&self, rumor_id: &str) -> Result<bool, DatabaseError> {
+        if self.schema < STEP5_SCHEMA_VERSION {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM federation_outbox o \
+             JOIN federation_peer p ON p.peer = o.peer \
+             WHERE o.rumor_id = ?1 AND o.state = 'queued' \
+               AND p.state = 'trusted' AND p.directions IN ('outbound', 'both'))",
+            params![rumor_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Marks a queued outbound message as published after NIP-20 `OK true`.
@@ -1481,6 +1544,168 @@ mod tests {
         assert!(published.relay_ok);
         assert_eq!(published.attempts, 2);
         store.verify_audit().expect("audit chain valid");
+    }
+
+    /// Trusts `peer` for kind 14 in both directions.
+    fn trust_peer(store: &mut Store, event: u8, admin: DidNostr, peer: DidNostr, at: u64) {
+        store
+            .upsert_federation_peer(
+                &Mutation::new(
+                    EventId::from_bytes([event; 32]),
+                    admin,
+                    UnixTime::from_secs(at),
+                ),
+                &NewPeer {
+                    peer,
+                    relay_url: "wss://192.0.2.1:7469".to_owned(),
+                    directions: FederationDirection::Both,
+                    allowed_kinds: vec![14],
+                },
+                |_| StoredResponse::new(200, b"ok".to_vec()),
+            )
+            .unwrap();
+    }
+
+    /// Queues the message `<event>` repeated, for `peer`; returns its rumor ID.
+    fn queue_for(store: &mut Store, event: u8, admin: DidNostr, peer: DidNostr, at: u64) -> String {
+        let rumor_id = format!("{event:02x}").repeat(32);
+        store
+            .queue_federation_message(
+                &Mutation::new(
+                    EventId::from_bytes([event; 32]),
+                    admin,
+                    UnixTime::from_secs(at),
+                ),
+                &NewOutboxMessage {
+                    rumor_id: rumor_id.clone(),
+                    peer,
+                    kind: 14,
+                    wrap_json: "{}".to_owned(),
+                },
+                |_| StoredResponse::new(202, b"queued".to_vec()),
+            )
+            .unwrap();
+        rumor_id
+    }
+
+    /// Each outbox row's rumor ID, state and last error, sorted.
+    fn outbox_states(store: &Store) -> Vec<(String, OutboxState, Option<String>)> {
+        let mut rows: Vec<_> = store
+            .federation_outbox(100)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.rumor_id, row.state, row.last_error))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// The details of every record of `action`, oldest first.
+    fn details(store: &Store, action: &str) -> Vec<AuditDetail> {
+        store
+            .audit_entries(0, 1000)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.record().action() == action)
+            .map(|entry| entry.record().detail().clone())
+            .collect()
+    }
+
+    #[test]
+    fn d07_withdrawing_a_peer_cancels_exactly_its_queued_messages() {
+        const AT: u64 = 1_700_000_100;
+        let (_dir, mut store, other, admin, peer) = bound_store();
+        trust_peer(&mut store, 2, admin, peer, AT);
+        trust_peer(&mut store, 3, admin, other, AT);
+        let sent = queue_for(&mut store, 0x10, admin, peer, AT);
+        let first = queue_for(&mut store, 0x11, admin, peer, AT);
+        let retrying = queue_for(&mut store, 0x12, admin, peer, AT);
+        let kept = queue_for(&mut store, 0x20, admin, other, AT);
+        store
+            .mark_federation_published(&sent, UnixTime::from_secs(AT + 1))
+            .unwrap();
+        store
+            .record_federation_retry(
+                &retrying,
+                "connection refused",
+                UnixTime::from_secs(AT + 900),
+                UnixTime::from_secs(AT + 1),
+            )
+            .unwrap();
+        assert!(store.federation_message_is_sendable(&first).unwrap());
+
+        let withdrawal = Mutation::new(
+            EventId::from_bytes([4; 32]),
+            admin,
+            UnixTime::from_secs(AT + 10),
+        );
+        store
+            .withdraw_federation_peer(&withdrawal, peer, |_| {
+                StoredResponse::new(200, b"ok".to_vec())
+            })
+            .unwrap();
+
+        let told = Some("peer withdrawn before delivery".to_owned());
+        let after = vec![
+            (sent, OutboxState::Published, None),
+            (first.clone(), OutboxState::Failed, told.clone()),
+            (retrying, OutboxState::Failed, told),
+            (kept.clone(), OutboxState::Queued, None),
+        ];
+        assert_eq!(outbox_states(&store), after);
+        assert!(!store.federation_message_is_sendable(&first).unwrap());
+        assert!(store.federation_message_is_sendable(&kept).unwrap());
+        let records = details(&store, action::FEDERATION_PEER_WITHDRAWN);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["messages_cancelled"], "2");
+
+        // Trusted again: only the other peer's message is due.
+        trust_peer(&mut store, 5, admin, peer, AT + 20);
+        let due: Vec<String> = store
+            .due_federation_outbox(UnixTime::from_secs(AT + 10_000), 10)
+            .unwrap()
+            .into_iter()
+            .map(|(entry, _)| entry.rumor_id)
+            .collect();
+        assert_eq!(due, [kept]);
+        assert_eq!(outbox_states(&store), after);
+        // And a new message to it goes as before.
+        let fresh = queue_for(&mut store, 0x13, admin, peer, AT + 21);
+        assert!(store.federation_message_is_sendable(&fresh).unwrap());
+        store.verify_audit().expect("audit chain valid");
+    }
+
+    #[test]
+    fn d07_trusting_a_withdrawn_peer_again_cancels_what_an_older_build_left_queued() {
+        const AT: u64 = 1_700_000_100;
+        let (_dir, mut store, other, admin, peer) = bound_store();
+        trust_peer(&mut store, 2, admin, peer, AT);
+        trust_peer(&mut store, 3, admin, other, AT);
+        let old = queue_for(&mut store, 0x11, admin, peer, AT);
+        let kept = queue_for(&mut store, 0x20, admin, other, AT);
+        // A withdrawal as a build before this rule wrote it.
+        store
+            .conn
+            .execute(
+                "UPDATE federation_peer SET state = 'withdrawn' WHERE peer = ?1",
+                params![peer.to_string()],
+            )
+            .unwrap();
+        trust_peer(&mut store, 4, admin, peer, AT + 20);
+        let states = outbox_states(&store);
+        assert_eq!((&states[0].0, states[0].1), (&old, OutboxState::Failed));
+        assert_eq!((&states[1].0, states[1].1), (&kept, OutboxState::Queued));
+        let records = details(&store, action::FEDERATION_PEER_ADDED);
+        assert_eq!(records.last().unwrap()["messages_cancelled"], "1");
+
+        // An update of a peer that is trusted cancels nothing.
+        let live = queue_for(&mut store, 0x12, admin, peer, AT + 21);
+        trust_peer(&mut store, 5, admin, peer, AT + 22);
+        assert!(store.federation_message_is_sendable(&live).unwrap());
+        assert!(!details(&store, action::FEDERATION_PEER_ADDED)
+            .last()
+            .unwrap()
+            .contains_key("messages_cancelled"));
     }
 
     #[test]

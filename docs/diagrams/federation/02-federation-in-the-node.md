@@ -83,7 +83,7 @@ sequenceDiagram
 
 **Drift:** D07 says to distinguish transport acceptance from durable delivery by observing the receiver's inbox commit (`docs/design/ADR.md:31`). The sender's outbox moves to `published` on the relay's `OK`, records `relay_ok = 1`, and the audit action is named `federation.message_delivered` (`crates/stratum-store/src/federation.rs:726-729`, `crates/stratum-store/src/audit.rs:162`); none of the cited files has the sender learn that the peer committed the message.
 
-**Debt:** the outbox state `failed` is parsed from the database and is the state `prune_federation` deletes, but no writer in the store or the worker ever sets it: a failing publish only updates `last_error` and `next_retry_at` on a row that stays `queued` (`crates/stratum-store/src/federation.rs:185`, `crates/stratum-store/src/federation.rs:770-773`, `crates/stratum-store/src/federation.rs:1018`). A message to a peer that never accepts it is retried every 30 seconds indefinitely, and a queued message is never pruned (`crates/stratum-store/src/federation.rs:1474`).
+**Debt:** a failing publish never ends by itself: it only updates `last_error` and `next_retry_at` on a row that stays `queued`, so a message to a trusted peer that never accepts it is retried every 30 seconds indefinitely, and a queued message is never pruned. The one writer of the state `failed` is the cancellation at a peer's withdrawal (since 2 January 2027; `crates/stratum-store/src/federation.rs`, `cancel_queued`).
 
 ## FD-02.3 Envelope layers
 
@@ -158,7 +158,7 @@ sequenceDiagram
     C->>W: wake the worker (stratum-controller/src/api/federation.rs:235)
     W->>W: desired relays recomputed, this peer's relay no longer subscribed (stratum-controller/src/federation.rs:625-631, 645-652)
     W->>R: stop that subscription (stratum-controller/src/federation.rs:654-665)
-    Note over W,S: queued outbox rows for the peer stay queued and are not sent (stratum-store/src/federation.rs:696-699)
+    Note over W,S: queued outbox rows for the peer became failed in the same transaction (stratum-store/src/federation.rs, cancel_queued)
     R->>W: a wrap from the withdrawn peer, if it still arrives
     W->>S: commit_federation_inbox refuses it as peer_withdrawn (stratum-store/src/federation.rs:820)
     S-->>W: Rejected, counted, one audit record per sender a minute (stratum-controller/src/federation.rs:913-919)
@@ -170,7 +170,7 @@ sequenceDiagram
 
 **Invariant:** the outbox read joins the peer row and requires `trusted` and an outbound direction, so a withdrawal stops sending even for messages queued before it (`crates/stratum-store/src/federation.rs:694-700`).
 
-**Open:** a message queued before a withdrawal is not cancelled; it stays `queued`, and the same read that skipped it while the peer was withdrawn will send it after the peer is trusted again, unless it has been pruned, which a queued row never is (`crates/stratum-store/src/federation.rs:696-699`, `crates/stratum-store/src/federation.rs:1474`). The cited files do not say whether an administrator who re-trusts a peer is expected to know that old messages go out.
+**Invariant:** since 2 January 2027 a withdrawal cancels what was queued for the peer, in the same transaction: each row becomes `failed` with the reason, and trusting the peer again sends none of them (`crates/stratum-store/src/federation.rs`, `cancel_queued`). The worker asks the store before each send, so a batch read before the withdrawal sends nothing more to that peer; a send already begun may still reach the relay.
 
 ## FD-02.6 The node-to-node only boundary
 

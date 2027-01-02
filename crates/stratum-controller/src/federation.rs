@@ -526,6 +526,21 @@ async fn run_outbox(app: App, tls: Arc<ClientConfig>) {
     }
 }
 
+/// Whether a message of a batch already read may still be sent. Since the
+/// read, egress may have gone off, or the peer may have been withdrawn and
+/// its queued messages cancelled.
+fn may_still_send(app: &App, rumor_id: &str) -> bool {
+    let core = app.core();
+    core.runtime.federation_allowed()
+        && core
+            .store
+            .federation_message_is_sendable(rumor_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed to read federation outbox");
+                false
+            })
+}
+
 async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     let now = app.clock.now();
     let due = {
@@ -544,9 +559,8 @@ async fn deliver_due(app: &App, tls: &Arc<ClientConfig>) {
     };
 
     for (entry, relay_url) in due {
-        // The batch was read under the lock; egress may have gone off since.
-        if !app.core().runtime.federation_allowed() {
-            return;
+        if !may_still_send(app, &entry.rumor_id) {
+            continue;
         }
         let wrap: SignedEvent = match serde_json::from_str(&entry.wrap_json) {
             Ok(ev) => ev,

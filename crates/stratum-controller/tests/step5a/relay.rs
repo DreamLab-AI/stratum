@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -145,6 +145,58 @@ impl Counting {
 }
 
 impl Drop for Counting {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A TCP listener that counts the connections it accepts and holds each
+/// open, silent, until [`Stalling::release`] closes those it has.
+struct Stalling {
+    addr: SocketAddr,
+    held: Arc<Mutex<Vec<TcpStream>>>,
+    count: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Stalling {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let addr = listener.local_addr().expect("address");
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (keep, seen, halt) = (Arc::clone(&held), Arc::clone(&count), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !halt.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        keep.lock().expect("held").push(client);
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Self {
+            addr,
+            held,
+            count,
+            stop,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        self.held.lock().expect("held").clear();
+    }
+}
+
+impl Drop for Stalling {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
     }
@@ -493,4 +545,103 @@ fn fr6_a_restored_node_stays_off_the_relay_until_released() {
 
     drop(a2);
     rt.block_on(relay.shutdown());
+}
+
+/// Trusts `peer` for sending only, so the node opens no subscription to
+/// `relay` and every connection there is a message being sent.
+fn trust_outbound(node: &Node, peer: DidNostr, relay: SocketAddr) {
+    let added = node.admin_post(
+        &admin(),
+        "/api/v1/federation/peers",
+        json!({
+            "node": node.did.to_string(),
+            "peer": peer.to_string(),
+            "relay_url": format!("wss://{relay}"),
+            "directions": "outbound",
+            "allowed_kinds": [DEFAULT_FEDERATION_KIND],
+            "operation_id": crate::common::op("peer"),
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(added.status, 200, "add peer: {}", added.text());
+}
+
+/// D07: a peer withdrawn while the worker is part-way through a batch is
+/// sent nothing more from it, and the administrator reads each cancelled
+/// message as `failed` with the reason. Positive control: the other peer's
+/// message in the same batch is still tried.
+#[test]
+fn d07_a_withdrawal_cancels_the_rest_of_a_batch_and_tells_the_sender() {
+    let certs = tempfile::tempdir().expect("temp dir");
+    let relay = Stalling::start();
+    let s = Held::start(Egress::On, Some(ca_only(certs.path())));
+    let (gone, kept) = (PeerSigner::start(), PeerSigner::start());
+    trust_outbound(&s.node, gone.did, relay.addr);
+    trust_outbound(&s.node, kept.did, relay.addr);
+
+    // The first message holds the worker while the next three queue up.
+    send(&s.node, gone.did, "one");
+    assert!(
+        wait_for(POLL * 3, || relay.connections() == 1),
+        "the first message is being sent"
+    );
+    send(&s.node, gone.did, "two");
+    send(&s.node, gone.did, "three");
+    send(&s.node, kept.did, "for the other peer");
+    relay.release();
+    assert!(
+        wait_for(POLL * 3, || relay.connections() == 2),
+        "the batch of three has begun"
+    );
+
+    let withdrawn = s.node.admin_post(
+        &admin(),
+        &format!("/api/v1/federation/peers/{}/withdraw", gone.did),
+        json!({
+            "node": s.node.did.to_string(),
+            "peer": gone.did.to_string(),
+            "operation_id": crate::common::op("withdraw"),
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(withdrawn.status, 200, "withdraw: {}", withdrawn.text());
+
+    let tried = || {
+        relay.release();
+        s.node
+            .store()
+            .federation_outbox(10)
+            .expect("outbox")
+            .iter()
+            .any(|row| row.peer == kept.did && row.attempts > 0)
+    };
+    assert!(
+        wait_for(POLL * 5, tried),
+        "the other peer's message is tried"
+    );
+    std::thread::sleep(POLL * 2);
+    // "one", then at most one of the withdrawn peer's two (the one being
+    // sent at the withdrawal), then the other peer's.
+    assert!(
+        relay.connections() <= 3,
+        "{} connections: the withdrawn peer was sent more",
+        relay.connections()
+    );
+
+    let listed = s
+        .node
+        .admin_get(&admin(), "/api/v1/federation/messages")
+        .json();
+    let rows = listed["outbox"].as_array().expect("outbox");
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        if row["peer"] == json!(gone.did.to_string()) {
+            assert_eq!(row["state"], "failed", "{row}");
+            assert_eq!(row["last_error"], "peer withdrawn before delivery", "{row}");
+        } else {
+            assert_eq!(row["state"], "queued", "{row}");
+        }
+    }
 }
