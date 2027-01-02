@@ -15,6 +15,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
+use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -175,8 +176,31 @@ where
     Ok(sender)
 }
 
+/// `groups` with the hybrid `X25519MLKEM768` first and the others after it in
+/// the order given. The order is the client's preference, and a server
+/// without the hybrid group is still served by one of the others (ADR D14).
+fn hybrid_first(groups: Vec<&'static dyn SupportedKxGroup>) -> Vec<&'static dyn SupportedKxGroup> {
+    let hybrid = aws_lc_rs::kx_group::X25519MLKEM768;
+    std::iter::once(hybrid)
+        .chain(
+            groups
+                .into_iter()
+                .filter(|group| group.name() != hybrid.name()),
+        )
+        .collect()
+}
+
+/// The `aws-lc-rs` provider, preferring the hybrid key exchange group. The
+/// preference is stated here and not left to the library's default order.
+fn provider() -> Arc<CryptoProvider> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = hybrid_first(provider.kx_groups);
+    Arc::new(provider)
+}
+
 /// A TLS 1.3 client configuration trusting the certificates in `ca_file`,
-/// with `rustls` and its `aws-lc-rs` provider, offering HTTP/1.1.
+/// with `rustls` and its `aws-lc-rs` provider, preferring `X25519MLKEM768`
+/// and offering HTTP/1.1.
 fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>, TlsError> {
     let shown = ca_file.display().to_string();
     let read = |reason: String| TlsError::Read {
@@ -199,8 +223,7 @@ fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>, TlsError> {
     if added == 0 {
         return Err(TlsError::Empty(shown));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -210,6 +233,8 @@ fn client_config(ca_file: &Path) -> Result<Arc<ClientConfig>, TlsError> {
 
 #[cfg(test)]
 mod tests {
+    use rustls::NamedGroup;
+
     use super::*;
     use crate::config::{Api, AuthStyle};
 
@@ -334,6 +359,40 @@ mod tests {
                 "{address}: plaintext_lan"
             );
             assert!(daemon().allows(&local(), ip(address)), "{address}: https");
+        }
+    }
+
+    fn names(groups: &[&dyn SupportedKxGroup]) -> Vec<NamedGroup> {
+        groups.iter().map(|group| group.name()).collect()
+    }
+
+    #[test]
+    fn g62_the_hybrid_group_goes_first_whatever_order_the_library_has() {
+        use aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+        let expected = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+        ];
+        for given in [
+            vec![X25519, SECP256R1, X25519MLKEM768],
+            vec![X25519, X25519MLKEM768, SECP256R1],
+            vec![X25519MLKEM768, X25519, SECP256R1],
+            vec![X25519, SECP256R1],
+        ] {
+            assert_eq!(names(&hybrid_first(given.clone())), expected, "{given:?}");
+        }
+    }
+
+    #[test]
+    fn g62_the_client_offers_the_hybrid_group_first_and_keeps_the_classical_ones() {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test-ca.pem");
+        let config = client_config(&ca).expect("a client configuration");
+        let offered = names(&config.crypto_provider().kx_groups);
+        assert_eq!(offered[0], NamedGroup::X25519MLKEM768, "{offered:?}");
+        for group in names(aws_lc_rs::DEFAULT_KX_GROUPS) {
+            let times = offered.iter().filter(|name| **name == group).count();
+            assert_eq!(times, 1, "{group:?} once in {offered:?}");
         }
     }
 }

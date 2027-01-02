@@ -1,6 +1,7 @@
-//! Cases G27 to G29 of `docs/expectations/step-4c-gateway.md`: an `https`
-//! upstream is verified against `ca_file`, and under the daemon's own rules
-//! a `remote` route never connects to an address that is not public.
+//! Cases G27 to G29 and G62 of `docs/expectations/step-4c-gateway.md`: an
+//! `https` upstream is verified against `ca_file`, under the daemon's own
+//! rules a `remote` route never connects to an address that is not public,
+//! and the hybrid key exchange group is preferred.
 //!
 //! The certificates are made with `openssl`; without it the test says
 //! `skipped` and passes.
@@ -16,6 +17,8 @@ use common::{
     chat, config_text, member, openai_answer, post, route, scratch, socket, start, try_start,
     write_consent, Canned, Fake, Now, ALICE,
 };
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
+use rustls::NamedGroup;
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use stratum_gateway::{Config, Gateway};
@@ -95,14 +98,17 @@ fn server(dir: &Path, ca: &str) -> bool {
 }
 
 fn acceptor(dir: &Path) -> tokio_rustls::TlsAcceptor {
+    acceptor_with(dir, aws_lc_rs::default_provider())
+}
+
+fn acceptor_with(dir: &Path, provider: CryptoProvider) -> tokio_rustls::TlsAcceptor {
     let certificates: Vec<CertificateDer<'static>> =
         CertificateDer::pem_file_iter(dir.join("srv.pem"))
             .expect("the certificate file")
             .collect::<Result<_, _>>()
             .expect("certificates");
     let key = PrivateKeyDer::from_pem_file(dir.join("srv.key")).expect("the key");
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
         .with_no_client_auth()
@@ -252,4 +258,62 @@ async fn g28_under_the_daemons_rules_a_remote_route_is_refused_a_loopback_addres
     );
     assert_eq!(fake.count(), 0, "the upstream received no request");
     gateway.shutdown().await;
+}
+
+/// One request through the gateway to an upstream offering `groups`; returns
+/// the group the upstream negotiated.
+async fn negotiated_with(
+    certs: &Path,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> Vec<NamedGroup> {
+    let provider = CryptoProvider {
+        kx_groups: groups,
+        ..aws_lc_rs::default_provider()
+    };
+    let fake = Fake::start_tls(
+        |_| Canned::json(200, &openai_answer(2, 3)),
+        acceptor_with(certs, provider),
+    )
+    .await;
+    let dir = scratch();
+    std::fs::copy(certs.join("trusted.pem"), dir.path().join("ca.pem")).expect("copy");
+    let body = format!(
+        "{}{}",
+        route(
+            "house",
+            "openai",
+            "local",
+            &format!("https://localhost:{}/v1", fake.addr.port()),
+            "models = [\"house-model\"]"
+        ),
+        member(ALICE, &["house"], "")
+    );
+    let gateway = start(dir.path(), &body, &Now::noon());
+    let got = post(&socket(dir.path(), ALICE), CHAT, &chat("house-model")).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    assert_eq!(fake.count(), 1, "the request arrived");
+    gateway.shutdown().await;
+    fake.groups()
+}
+
+#[tokio::test]
+async fn g62_an_upstream_with_the_hybrid_group_gets_it_and_one_without_still_connects() {
+    use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
+    let Some(certs) = certificates() else { return };
+    assert_eq!(
+        negotiated_with(certs.path(), vec![X25519, SECP256R1, X25519MLKEM768]).await,
+        [NamedGroup::X25519MLKEM768],
+        "the client's preference decides, though the upstream lists the group last"
+    );
+    for (classical, name) in [
+        (X25519, NamedGroup::X25519),
+        (SECP256R1, NamedGroup::secp256r1),
+        (SECP384R1, NamedGroup::secp384r1),
+    ] {
+        assert_eq!(
+            negotiated_with(certs.path(), vec![classical]).await,
+            [name],
+            "an upstream with only a classical group is still served"
+        );
+    }
 }
